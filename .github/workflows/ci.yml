@@ -53,8 +53,8 @@ jobs:
 
       - name: Style (tests, benchmarks)
         run: |
-          dotnet format style tests/Gladhen3.Tests/Gladhen3.Tests.csproj --verify-no-changes --severity warn
-          dotnet format style benchmarks/Gladhen3.Benchmarks/Gladhen3.Benchmarks.csproj --verify-no-changes --severity warn
+          dotnet format tests/Gladhen3.Tests/Gladhen3.Tests.csproj --include tests/ --verify-no-changes --severity warn
+          dotnet format benchmarks/Gladhen3.Benchmarks/Gladhen3.Benchmarks.csproj --include benchmarks/ --verify-no-changes --severity warn
 
       - name: Upload test results
         if: always()

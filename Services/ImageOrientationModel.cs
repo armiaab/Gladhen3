@@ -16,19 +16,39 @@ internal sealed class BgraPicture(int width, int height, byte[] pixels)
     public int Height { get; } = height;
     public byte[] Pixels { get; } = pixels;
 
+    /// <summary>Longest edge decoded for a model: four times the largest input it may take.</summary>
+    internal const int MaxDecodeEdge = OrientationModelSpec.MaxInputEdge * 4;
+
+    /// <summary>Most pixels decoded for a model, 64 MB as BGRA.</summary>
+    internal const long MaxDecodePixels = 16L * 1024 * 1024;
+
+    /// <summary>The size to decode a <paramref name="width"/> × <paramref name="height"/> source at for <paramref name="spec"/>.</summary>
+    internal static (int Width, int Height) DecodeSize(int width, int height, OrientationModelSpec spec)
+    {
+        var scale = spec.Resize switch
+        {
+            ModelResize.Crop => Math.Min(spec.Width, spec.Height) / spec.CropShare / Math.Min(width, height),
+            ModelResize.Fit => Math.Max(spec.Width, spec.Height) / (double)Math.Max(width, height),
+            _ => Math.Max(spec.Width, spec.Height) / (double)Math.Min(width, height)
+        };
+
+        // The crop share and the source's aspect ratio both stretch the long edge without limit;
+        // Fill samples relative to the picture, so a smaller one only costs detail.
+        var cap = Math.Min(MaxDecodeEdge / (double)Math.Max(width, height), Math.Sqrt(MaxDecodePixels / ((double)width * height)));
+
+        // Rounded down when capped, or rounding could step a pixel past the cap.
+        Func<double, double> round = scale > cap ? Math.Floor : Math.Round;
+        scale = Math.Min(scale, cap);
+        return (Math.Clamp((int)round(width * scale), 1, MaxDecodeEdge), Math.Clamp((int)round(height * scale), 1, MaxDecodeEdge));
+    }
+
     /// <summary>Decodes near the size <paramref name="spec"/> needs, so WIC does most of the downscaling.</summary>
     public static async Task<BgraPicture> DecodeAsync(BitmapDecoder decoder, OrientationModelSpec spec, ExifOrientationMode exif)
     {
         var swapped = exif == ExifOrientationMode.RespectExifOrientation && decoder.OrientedPixelWidth != decoder.PixelWidth;
         var (w, h) = swapped ? ((int)decoder.PixelHeight, (int)decoder.PixelWidth) : ((int)decoder.PixelWidth, (int)decoder.PixelHeight);
 
-        var scale = spec.Resize switch
-        {
-            ModelResize.Crop => Math.Min(spec.Width, spec.Height) / spec.CropShare / Math.Min(w, h),
-            ModelResize.Fit => Math.Max(spec.Width, spec.Height) / (double)Math.Max(w, h),
-            _ => Math.Max(spec.Width, spec.Height) / (double)Math.Min(w, h)
-        };
-        var (sw, sh) = (Math.Max(1, (int)Math.Round(w * scale)), Math.Max(1, (int)Math.Round(h * scale)));
+        var (sw, sh) = DecodeSize(w, h, spec);
 
         // The transform's size is the stored one; an EXIF quarter turn swaps it afterwards.
         var transform = new BitmapTransform { InterpolationMode = BitmapInterpolationMode.Fant };
@@ -99,7 +119,7 @@ internal sealed class BgraPicture(int width, int height, byte[] pixels)
                     // Channel 0 of the tensor is red for RGB, blue for BGR; BGRA keeps blue at 0.
                     var source = c == 0 ? c0 : c == 2 ? c2 : 1;
                     var value = inside ? Sample(sx, sy, source) : 0f;
-                    var normalised = ((value * spec.Scale) - spec.Mean[c]) / spec.Std[c];
+                    var normalised = spec.Normalise(value, c);
                     var index = channelsLast ? offset + (((y * outW) + x) * 3) + c : offset + (c * plane) + (y * outW) + x;
                     tensor[index] = normalised;
                 }

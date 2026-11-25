@@ -355,25 +355,31 @@ public sealed partial class MainWindow
             if (_viewerInFlight == (version, edge)) _viewerInFlight = default;
         }
 
-        if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item))
+        // The source copies the pixels, so the bitmap goes either way; the source goes too unless
+        // it is shown. Cancellation can land on either await.
+        SoftwareBitmapSource? source = null;
+        try
         {
-            bitmap.Dispose();
-            return;
+            using (bitmap)
+            {
+                if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+
+                source = new SoftwareBitmapSource();
+                await source.SetBitmapAsync(bitmap).AsTask(cancellationToken);
+            }
+
+            if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+
+            var previous = ViewerImage.Source as SoftwareBitmapSource;
+            ViewerImage.Source = source;
+            source = null;
+            previous?.Dispose();
+        }
+        finally
+        {
+            source?.Dispose();
         }
 
-        var source = new SoftwareBitmapSource();
-        await source.SetBitmapAsync(bitmap).AsTask(cancellationToken);
-        bitmap.Dispose();
-
-        if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item))
-        {
-            source.Dispose();
-            return;
-        }
-
-        var previous = ViewerImage.Source as SoftwareBitmapSource;
-        ViewerImage.Source = source;
-        previous?.Dispose();
         _viewerRenderedEdge = edge;
         Log.Debug("Viewer rendered {Edge}px for a {Width}x{Height} sheet at {Zoom:P0} zoom, scale {Scale}",
             edge, ViewerSheet.Width, ViewerSheet.Height, zoom, scale);

@@ -106,7 +106,7 @@ public sealed partial class MainWindow : Window
         var pdfPageCount = _documentItems.Count(d => d.Type is DocumentType.PdfPage or DocumentType.BlankPage);
         ItemCountTextBlock.Text = DescribeContents(imageCount, pdfPageCount);
 
-        SaveButton.IsEnabled = hasPages;
+        SaveButton.IsEnabled = hasPages && !_saving;
         RotateLeftButton.IsEnabled = hasPages;
         RotateRightButton.IsEnabled = hasPages;
         NormalizeButton.IsEnabled = hasPages;
@@ -215,18 +215,36 @@ public sealed partial class MainWindow : Window
     private DispatcherTimer? _estimateTimer;
     private CancellationTokenSource? _estimateCts;
 
+    /// <summary>Section counts and the estimate are refreshed once the current burst of changes ends.</summary>
+    private bool _maintenanceQueued;
+    private bool _estimateWanted;
+    private bool _movedRows;
+
     private void DocumentItems_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         _pagesCache = null;
+
+        if (e.Action == NotifyCollectionChangedAction.Move) _movedRows = true;
+        else _estimateWanted = true;
+
+        // Each refresh scans the whole list; per row, a bulk edit or import chunk is quadratic.
+        if (_maintenanceQueued) return;
+        _maintenanceQueued = DispatcherQueue.TryEnqueue(RunCollectionMaintenance);
+        if (!_maintenanceQueued) RunCollectionMaintenance();
+    }
+
+    private void RunCollectionMaintenance()
+    {
+        _maintenanceQueued = false;
 
         // Counts only. Dividers cannot be inserted from inside the collection's own notification;
         // RefreshSections does that from the callers.
         UpdateSectionSummaries();
 
         // A move only changes the size when it crosses a section divider.
-        if (e.Action == NotifyCollectionChangedAction.Move && !HasSections) return;
-
-        ScheduleEstimate();
+        var estimate = _estimateWanted || (_movedRows && HasSections);
+        _estimateWanted = _movedRows = false;
+        if (estimate) ScheduleEstimate();
     }
 
     /// <summary>Schedules a fresh estimate, cancelling any run in progress.</summary>
@@ -705,8 +723,32 @@ public sealed partial class MainWindow : Window
         return (DestinationOutcome.Picked, file.Path);
     }
 
+    /// <summary>A save or extract is between its picker and its last file.</summary>
+    /// <remarks>
+    /// Two at once could write the same destination or copy a source aside twice. Edits during a
+    /// save run UpdateUIState, so the button alone is no guard.
+    /// </remarks>
+    private bool _saving;
+
+    /// <summary>Claims the one save slot; false if another save holds it.</summary>
+    private bool TryBeginSave()
+    {
+        if (_saving) return false;
+        _saving = true;
+        SaveButton.IsEnabled = false;
+        return true;
+    }
+
+    private void EndSave()
+    {
+        _saving = false;
+        SaveButton.IsEnabled = Pages.Count > 0;
+    }
+
     private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_saving) return;
+
         // With no dividers this is a single section holding every page.
         var sections = PdfSection.Split(_documentItems).Where(s => !s.IsEmpty).ToList();
 
@@ -750,11 +792,23 @@ public sealed partial class MainWindow : Window
     /// <summary>Writes these pages to a single PDF the user chooses the place for.</summary>
     private async Task SaveItemsAsync(List<DocumentItem> items, string? suggestedName, string? original = null)
     {
+        if (!TryBeginSave()) return;
+        try
+        {
+            await WriteItemsAsync(items, suggestedName, original);
+        }
+        finally
+        {
+            EndSave();
+        }
+    }
+
+    private async Task WriteItemsAsync(List<DocumentItem> items, string? suggestedName, string? original)
+    {
         var (outcome, outputPath) = await PickPdfDestinationAsync(suggestedName, original);
         if (outcome != DestinationOutcome.Picked) return;
 
         StatusTextBlock.Text = _resourceLoader.GetString("StatusCreatingPdf");
-        SaveButton.IsEnabled = false;
         SetBusy(true);
         try
         {
@@ -856,7 +910,6 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            SaveButton.IsEnabled = true;
             SetBusy(false);
         }
     }

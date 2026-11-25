@@ -510,6 +510,19 @@ public sealed partial class MainWindow
 
     private async Task SaveSectionsAsync(List<PdfSection> sections)
     {
+        if (!TryBeginSave()) return;
+        try
+        {
+            await WriteSectionsAsync(sections);
+        }
+        finally
+        {
+            EndSave();
+        }
+    }
+
+    private async Task WriteSectionsAsync(List<PdfSection> sections)
+    {
         var folder = await PickOutputFolderAsync();
         if (folder == null) return;
 
@@ -540,7 +553,6 @@ public sealed partial class MainWindow
             }
         }
 
-        SaveButton.IsEnabled = false;
         SetBusy(true);
 
         // Write every file from the same snapshot, whatever is edited meanwhile.
@@ -590,7 +602,6 @@ public sealed partial class MainWindow
         }
         finally
         {
-            SaveButton.IsEnabled = true;
             SetBusy(false);
         }
 

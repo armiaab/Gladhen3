@@ -140,7 +140,16 @@ public sealed record OrientationModelSpec
         && float.IsFinite(Scale) && Scale != 0
         && Channels is "RGB" or "BGR"
         && Mean is { Length: 3 } && Mean.All(float.IsFinite)
-        && Std is { Length: 3 } && Std.All(v => float.IsFinite(v) && MathF.Abs(v) >= 1e-6f);
+        && Std is { Length: 3 } && Std.All(v => float.IsFinite(v) && MathF.Abs(v) >= 1e-6f)
+        && NormalisesFinitely;
+
+    /// <summary>A pixel value, 0 to 255, as the model's input for <paramref name="channel"/>.</summary>
+    internal float Normalise(float value, int channel) => ((value * Scale) - Mean[channel]) / Std[channel];
+
+    /// <summary>Finite values can still overflow, say a Scale of float.MaxValue.</summary>
+    /// <remarks>The mapping is linear, so if the darkest and brightest pixel stay finite, every pixel does.</remarks>
+    private bool NormalisesFinitely
+        => Enumerable.Range(0, 3).All(c => float.IsFinite(Normalise(0f, c)) && float.IsFinite(Normalise(255f, c)));
 }
 
 /// <summary>One entry in the list of models a user has added.</summary>

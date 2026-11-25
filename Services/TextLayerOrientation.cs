@@ -1,8 +1,11 @@
 using PdfSharp.Pdf;
+using PdfSharp.Pdf.Advanced;
 using PdfSharp.Pdf.Content;
 using PdfSharp.Pdf.Content.Objects;
+using PdfSharp.Pdf.Filters;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 
 namespace Gladhen3.Services;
@@ -46,15 +49,26 @@ internal static class TextLayerOrientation
     /// <summary>How far a baseline may lean from a quarter turn and still count; a 45° watermark counts as none.</summary>
     private const double QuarterTolerance = 25;
 
-    /// <exception cref="PdfSharpException">The content stream cannot be parsed.</exception>
-    public static TextLayerReading Read(PdfPage page)
+    /// <summary>Decoded content one page may have, its forms included, each time one is drawn.</summary>
+    /// <remarks>
+    /// PDFsharp inflates without a limit, and a few KB of deflate can claim gigabytes. The parsed
+    /// operators take several times the bytes, so this stays well under what a lane can hold;
+    /// a page past it has its pixels read instead.
+    /// </remarks>
+    internal const long MaxContentBytes = 32L * 1024 * 1024;
+
+    /// <exception cref="PdfSharpException">The content cannot be parsed, or decodes past <see cref="MaxContentBytes"/>.</exception>
+    public static TextLayerReading Read(PdfPage page) => Read(page, MaxContentBytes);
+
+    /// <inheritdoc cref="Read(PdfPage)"/>
+    internal static TextLayerReading Read(PdfPage page, long contentLimit)
     {
         ArgumentNullException.ThrowIfNull(page);
 
         var reading = new TextLayerReading();
         var rotate = page.Elements.GetInteger("/Rotate");
-        var walker = new Walker(reading, rotate % 90 == 0 ? Models.DocumentItem.NormaliseRotation(rotate) : 0, PageArea(page));
-        walker.Walk(ContentReader.ReadContent(page), page.Elements.GetDictionary("/Resources") ?? page.Resources, Matrix.Identity, 0);
+        var walker = new Walker(reading, rotate % 90 == 0 ? Models.DocumentItem.NormaliseRotation(rotate) : 0, PageArea(page), contentLimit);
+        walker.Walk(ContentReader.ReadContent(walker.PageContent(page)), page.Elements.GetDictionary("/Resources") ?? page.Resources, Matrix.Identity, 0);
         return reading;
     }
 
@@ -87,8 +101,106 @@ internal static class TextLayerOrientation
         public int RenderMode;
     }
 
-    private sealed class Walker(TextLayerReading reading, int pageRotate, double pageArea)
+    private sealed class Walker(TextLayerReading reading, int pageRotate, double pageArea, long contentLimit)
     {
+        private readonly long _limit = contentLimit;
+
+        /// <summary>Decoded bytes still allowed for this page.</summary>
+        private long _left = contentLimit;
+
+        /// <summary>The page's content streams, decoded and joined as one.</summary>
+        public byte[] PageContent(PdfPage page)
+        {
+            // Raw, not GetValue: that would coerce a lone stream into PDFsharp's PdfContents.
+            var contents = page.Elements["/Contents"] is PdfReference reference ? reference.Value : page.Elements["/Contents"];
+            if (contents is PdfArray parts)
+            {
+                using var joined = new MemoryStream();
+                for (var i = 0; i < parts.Elements.Count; i++)
+                {
+                    if (parts.Elements.GetDictionary(i) is not { } part) continue;
+                    joined.Write(Decode(part));
+                    // Streams may split anywhere between tokens, never inside one.
+                    joined.WriteByte((byte)'\n');
+                }
+                return joined.ToArray();
+            }
+
+            return contents is PdfDictionary single ? Decode(single) : [];
+        }
+
+        /// <summary>A content stream's bytes through its filters, charged to this page's allowance.</summary>
+        /// <exception cref="ContentReaderException">It decodes past the allowance, or uses a filter that cannot be bounded.</exception>
+        public byte[] Decode(PdfDictionary dict)
+        {
+            var data = dict.Stream?.Value ?? [];
+            var filters = dict.Elements.GetValue("/Filter") switch
+            {
+                PdfArray chain => chain.Elements.Select(e => e is PdfName name ? name.Value : string.Empty).ToArray(),
+                PdfName name => [name.Value],
+                null => [],
+                _ => [string.Empty]
+            };
+
+            foreach (var filter in filters)
+            {
+                data = filter switch
+                {
+                    "/FlateDecode" or "/Fl" when !HasPredictor(dict) => Inflate(data),
+                    // These only shrink.
+                    "/ASCIIHexDecode" or "/AHx" or "/ASCII85Decode" or "/A85" => Filtering.Decode(data, filter)
+                        ?? throw new ContentReaderException($"Content stream is not valid {filter}."),
+                    // Bounded by their worst case: a 12-bit code yields at most 4096 bytes, a run 128.
+                    "/LZWDecode" or "/LZW" when Fits(data.LongLength * 4096 * 8 / 9) => Filtering.Decode(data, filter)
+                        ?? throw new ContentReaderException($"Content stream is not valid {filter}."),
+                    "/RunLengthDecode" or "/RL" when Fits(data.LongLength * 64) => Filtering.Decode(data, filter)
+                        ?? throw new ContentReaderException($"Content stream is not valid {filter}."),
+                    _ => throw new ContentReaderException($"Content stream filter '{filter}' is not read for orientation.")
+                };
+            }
+
+            Charge(data.LongLength);
+            return data;
+        }
+
+        private byte[] Inflate(byte[] zlib)
+        {
+            if (zlib.Length <= 2) return [];
+
+            using var inflated = new MemoryStream();
+            long length;
+            try
+            {
+                length = PdfService.InflateBounded(zlib, _left, chunk => inflated.Write(chunk));
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new ContentReaderException("Content stream is not valid deflate data.", ex);
+            }
+
+            if (length < 0) throw TooLarge();
+            return inflated.ToArray();
+        }
+
+        /// <summary>Content streams almost never use a predictor; one that does has its pixels read instead.</summary>
+        private static bool HasPredictor(PdfDictionary dict) => dict.Elements.GetValue("/DecodeParms") switch
+        {
+            PdfDictionary parms => parms.Elements.GetInteger("/Predictor") > 1,
+            PdfArray chain => chain.Elements.Any(e => (e is PdfReference r ? r.Value : e) is PdfDictionary p && p.Elements.GetInteger("/Predictor") > 1),
+            _ => false
+        };
+
+        private bool Fits(long bytes) => bytes <= _left;
+
+        private void Charge(long bytes)
+        {
+            if (bytes > _left) throw TooLarge();
+            _left -= bytes;
+        }
+
+        private ContentReaderException TooLarge()
+            => new($"Page content decodes past {_limit} bytes; its text layer is not read.");
+
         public void Walk(CSequence content, PdfDictionary? resources, Matrix ctm, int depth)
         {
             var state = new State { Ctm = ctm, FontSize = 1, HorizontalScale = 1 };
@@ -182,7 +294,7 @@ internal static class TextLayerOrientation
                         : Matrix.Identity;
 
                     // A form without resources of its own uses its parent's.
-                    Walk(ContentReader.ReadContent(xobject.Stream.UnfilteredValue),
+                    Walk(ContentReader.ReadContent(Decode(xobject)),
                         xobject.Elements.GetDictionary("/Resources") ?? resources,
                         matrix.Then(ctm),
                         depth + 1);

@@ -14,47 +14,44 @@ namespace Gladhen3.Benchmarks;
 [MemoryDiagnoser]
 public class ActivationBenchmarks
 {
-	private string[] paths = Array.Empty<string>();
-	private string query = string.Empty;
-	private byte[] message = Array.Empty<byte>();
+    private string[] paths = Array.Empty<string>();
+    private string query = string.Empty;
+    private byte[] message = Array.Empty<byte>();
 
-	[Params(10, 2000)]
-	public int Count { get; set; }
+    [Params(10, 2000)]
+    public int Count { get; set; }
 
-	[GlobalSetup]
-	public void
-	Setup()
-	{
-		MemoryStream stream;
-		int i;
+    [GlobalSetup]
+    public void Setup()
+    {
+        MemoryStream stream;
+        int i;
 
-		paths = new string[Count];
-		for (i = 0; i < Count; i++)
-			paths[i] = $@"C:\Users\someone\Scans\batch, {i}\page {i}.jpg";
-		query = "?files=" + string.Join(",",
-		    Array.ConvertAll(paths, Uri.EscapeDataString));
+        paths = new string[Count];
+        for (i = 0; i < Count; i++)
+            paths[i] = $@"C:\Users\someone\Scans\batch, {i}\page {i}.jpg";
+        query = "?files=" + string.Join(",",
+            Array.ConvertAll(paths, Uri.EscapeDataString));
 
-		stream = new MemoryStream();
-		ActivationProtocol.Write(stream, paths);
-		message = stream.ToArray();
-	}
+        stream = new MemoryStream();
+        ActivationProtocol.Write(stream, paths);
+        message = stream.ToArray();
+    }
 
-	[Benchmark]
-	public int
-	ParseQuery()
-	{
+    [Benchmark]
+    public int ParseQuery()
+    {
 
-		return (ActivationProtocol.ParseFilesQuery(query).Count);
-	}
+        return ActivationProtocol.ParseFilesQuery(query).Count;
+    }
 
-	[Benchmark]
-	public int
-	ReadMessage()
-	{
-		List<string>? read;
+    [Benchmark]
+    public int ReadMessage()
+    {
+        List<string>? read;
 
-		read = ActivationProtocol.ReadAsync(new MemoryStream(message),
-		    CancellationToken.None).GetAwaiter().GetResult();
-		return (read?.Count ?? 0);
-	}
+        read = ActivationProtocol.ReadAsync(new MemoryStream(message),
+            CancellationToken.None).GetAwaiter().GetResult();
+        return read?.Count ?? 0;
+    }
 }

@@ -11,71 +11,67 @@ namespace Gladhen3.Tests;
  */
 public sealed class PdfSectionTests
 {
-	[Theory]
-	[InlineData("CON")]
-	[InlineData("con")]
-	[InlineData("CON.report")]
-	[InlineData("nul .x")]
-	[InlineData("COM1.txt")]
-	[InlineData("LPT9")]
-	[InlineData("CONIN$")]
-	[InlineData("conout$.log")]
-	[InlineData("COM¹")]
-	public void
-	ReservedDeviceNamesArePrefixed(string name)
-	{
-		string stem;
+    [Theory]
+    [InlineData("CON")]
+    [InlineData("con")]
+    [InlineData("CON.report")]
+    [InlineData("nul .x")]
+    [InlineData("COM1.txt")]
+    [InlineData("LPT9")]
+    [InlineData("CONIN$")]
+    [InlineData("conout$.log")]
+    [InlineData("COM¹")]
+    public void ReservedDeviceNamesArePrefixed(string name)
+    {
+        string stem;
 
-		stem = PdfSection.MakeSafeStem(name);
+        stem = PdfSection.MakeSafeStem(name);
 
-		Assert.StartsWith("_", stem);
-		Assert.False(PdfSection.IsReservedDeviceName(stem));
-	}
+        Assert.StartsWith("_", stem);
+        Assert.False(PdfSection.IsReservedDeviceName(stem));
+    }
 
-	[Theory]
-	[InlineData("Contract", "Contract")]
-	[InlineData("CONSOLE", "CONSOLE")]
-	[InlineData("COM10", "COM10")]
-	[InlineData("report.CON", "report.CON")]
-	[InlineData("a/b:c", "a_b_c")]
-	[InlineData("  trailing dots...  ", "trailing dots")]
-	public void
-	OrdinaryNamesAreKept(string name, string expected)
-	{
+    [Theory]
+    [InlineData("Contract", "Contract")]
+    [InlineData("CONSOLE", "CONSOLE")]
+    [InlineData("COM10", "COM10")]
+    [InlineData("report.CON", "report.CON")]
+    [InlineData("a/b:c", "a_b_c")]
+    [InlineData("  trailing dots...  ", "trailing dots")]
+    public void OrdinaryNamesAreKept(string name, string expected)
+    {
 
-		Assert.Equal(expected, PdfSection.MakeSafeStem(name));
-	}
+        Assert.Equal(expected, PdfSection.MakeSafeStem(name));
+    }
 
-	[Theory]
-	[InlineData(null)]
-	[InlineData("")]
-	[InlineData("   ")]
-	[InlineData("...")]
-	public void
-	EmptyNamesGiveEmptyStem(string? name)
-	{
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("...")]
+    public void EmptyNamesGiveEmptyStem(string? name)
+    {
 
-		Assert.Equal(string.Empty, PdfSection.MakeSafeStem(name));
-	}
+        Assert.Equal(string.Empty, PdfSection.MakeSafeStem(name));
+    }
 
-	[Fact]
-	public void
-	DuplicateAndEmptyNamesAreResolved()
-	{
-		List<PdfSection> sections;
-		List<string> names;
+    [Fact]
+    public void DuplicateAndEmptyNamesAreResolved()
+    {
+        List<PdfSection> sections;
+        List<string> names;
 
-		sections = new List<PdfSection> {
-			new PdfSection("Part", null, new List<DocumentItem>()),
-			new PdfSection("part", null, new List<DocumentItem>()),
-			new PdfSection("", null, new List<DocumentItem>()),
-			new PdfSection("CON", null, new List<DocumentItem>()),
-		};
+        sections = new List<PdfSection> {
+            new PdfSection("Part", null, new List<DocumentItem>()),
+            new PdfSection("part", null, new List<DocumentItem>()),
+            new PdfSection("", null, new List<DocumentItem>()),
+            new PdfSection("CON", null, new List<DocumentItem>()),
+        };
 
-		names = PdfSection.ResolveFileNames(sections, "Section");
+        names = PdfSection.ResolveFileNames(sections, "Section");
 
-		Assert.Equal(new[] {
-			"Part.pdf", "part (2).pdf", "Section 3.pdf", "_CON.pdf"
-		}, names);
-	}
+        Assert.Equal(new[] {
+            "Part.pdf", "part (2).pdf", "Section 3.pdf", "_CON.pdf"
+        }, names);
+    }
 }
