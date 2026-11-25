@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Serilog;
 using Serilog.Events;
+using Serilog.Formatting.Display;
 using Windows.ApplicationModel;
 using Windows.Storage;
 
@@ -40,12 +41,14 @@ public static class AppLog
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Is(minimumLevel)
                 .WriteTo.File(
+                    new RedactingTextFormatter(
+                        new MessageTemplateTextFormatter(OutputTemplate),
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
                     Path.Combine(Directory, FileNameTemplate),
                     rollingInterval: RollingInterval.Day,
                     rollOnFileSizeLimit: true,
                     fileSizeLimitBytes: MaxFileBytes,
-                    retainedFileCountLimit: RetainedFiles,
-                    outputTemplate: OutputTemplate)
+                    retainedFileCountLimit: RetainedFiles)
                 .CreateLogger();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

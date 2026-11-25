@@ -362,6 +362,8 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 /ShellExtension.dll
+# A stale build once committed here; packaging builds the DLL from Interop/ sources.
+Interop/ShellExtension.dll
 *.cer
 
 # What building the codec SDK sample in place produces

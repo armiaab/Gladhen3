@@ -15,8 +15,13 @@ namespace Gladhen3.Services;
 /// A C interface so codecs can be built from existing C libraries without .NET. The plugin
 /// runs in-process, so a crash in it ends the app; its output is validated before use,
 /// since a malformed stream would only fail later in someone's PDF reader.
+/// <para>
+/// No signature check: the user picks the DLL, and running it is the point. The DLL is
+/// trusted, then, and what is guarded is everything else it would load: its dependencies
+/// resolve from safe folders only (see <see cref="Load"/>).
+/// </para>
 /// </remarks>
-internal sealed unsafe class NativeImageCodec : IImageCodec
+internal sealed unsafe partial class NativeImageCodec : IImageCodec
 {
     /// <summary>The interface version this app implements; GLADHEN_CODEC_ABI in the header.</summary>
     public const uint AbiVersion = 1;
@@ -28,6 +33,13 @@ internal sealed unsafe class NativeImageCodec : IImageCodec
 
     private const int MaxNameBytes = 256;
     private const int MaxNameLength = 64;
+
+    private const uint LoadLibrarySearchDllLoadDir = 0x00000100;
+    private const uint LoadLibrarySearchDefaultDirs = 0x00001000;
+    private const int ErrorBadExeFormat = 193;
+
+    [LibraryImport("kernel32.dll", EntryPoint = "LoadLibraryExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint LoadLibraryExW(string fileName, nint file, uint flags);
 
     /// <summary>Filters a plugin may produce: those every PDF reader decodes.</summary>
     /// <remarks>No CCITTFax (needs decode parameters the interface cannot carry), no LZW (no gain over Flate).</remarks>
@@ -113,19 +125,20 @@ internal sealed unsafe class NativeImageCodec : IImageCodec
         if (!File.Exists(path))
             throw new CodecException(CodecFailureReason.NotFound, $"'{Path.GetFileName(path)}' is no longer installed.") { Path = path };
 
-        nint library;
-        try
+        // Its dependencies come from its own folder, the app's folder and System32 only: not the
+        // current directory or PATH, where a planted DLL of the right name would run instead.
+        var library = LoadLibraryExW(Path.GetFullPath(path), 0, LoadLibrarySearchDllLoadDir | LoadLibrarySearchDefaultDirs);
+        if (library == 0)
         {
-            library = NativeLibrary.Load(path);
-        }
-        catch (BadImageFormatException ex)
-        {
-            throw new CodecException(CodecFailureReason.WrongArchitecture,
-                $"'{Path.GetFileName(path)}' is not a {RuntimeInformation.ProcessArchitecture} DLL.", ex) { Path = path };
-        }
-        catch (DllNotFoundException ex)
-        {
-            throw new CodecException(CodecFailureReason.LoadFailed, $"Windows could not load '{Path.GetFileName(path)}'.", ex) { Path = path };
+            var error = Marshal.GetLastPInvokeError();
+            var cause = new System.ComponentModel.Win32Exception(error);
+            if (error == ErrorBadExeFormat)
+            {
+                throw new CodecException(CodecFailureReason.WrongArchitecture,
+                    $"'{Path.GetFileName(path)}' is not a {RuntimeInformation.ProcessArchitecture} DLL.", cause) { Path = path };
+            }
+
+            throw new CodecException(CodecFailureReason.LoadFailed, $"Windows could not load '{Path.GetFileName(path)}'.", cause) { Path = path };
         }
 
         try

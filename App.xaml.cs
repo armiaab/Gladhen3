@@ -3,7 +3,6 @@ using Serilog;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -14,7 +13,6 @@ namespace Gladhen3;
 public partial class App : Application
 {
     private const string MutexName = "Gladhen3_SingleInstance_Mutex";
-    private const string PipeName = "Gladhen3_IPC_Pipe";
 
     private static Mutex? _mutex;
     private static CancellationTokenSource? _pipeServerCts;
@@ -125,7 +123,7 @@ public partial class App : Application
     {
         try
         {
-            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+            using var client = Services.ActivationProtocol.CreateClient(Services.ActivationProtocol.PipeName);
             client.Connect(2000);
 
             Services.ActivationProtocol.Write(client, filePaths);
@@ -153,31 +151,34 @@ public partial class App : Application
         {
             try
             {
-                await using var server = new NamedPipeServerStream(
-                    PipeName,
-                    PipeDirection.In,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
+                await using var server = Services.ActivationProtocol.CreateServer(Services.ActivationProtocol.PipeName);
 
                 await server.WaitForConnectionAsync(cancellationToken);
 
                 if (cancellationToken.IsCancellationRequested)
                     break;
 
-                var paths = await Services.ActivationProtocol.ReadAsync(server, cancellationToken);
+                // A sender that connects and says nothing must not hold the only listener.
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(Services.ActivationProtocol.MessageTimeout);
+
+                var paths = await Services.ActivationProtocol.ReadAsync(server, timeout.Token);
                 if (paths == null) continue;
 
-                var existing = paths.Where(File.Exists).ToList();
+                var existing = paths.Where(IsOpenableFile).ToList();
                 if (existing.Count == 0) continue;
 
                 Log.Information("Received {Count} file(s) from another instance", existing.Count);
                 if (_uiQueue?.TryEnqueue(() => EnqueueActivation(existing)) != true)
                     Log.Warning("Could not queue {Count} received file(s); the window is shutting down", existing.Count);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
+            }
+            catch (OperationCanceledException)
+            {
+                Log.Warning("Dropped an activation connection that sent nothing within {Timeout}", Services.ActivationProtocol.MessageTimeout);
             }
             // One bad message must not stop the listener.
             catch (Exception ex)
@@ -218,15 +219,20 @@ public partial class App : Application
             {
                 ParseGladhenUri(arg, filePaths);
             }
-            else if (arg != cmdArgs[0] && !arg.StartsWith('-') && File.Exists(arg))
+            else if (arg != cmdArgs[0] && !arg.StartsWith('-') && IsOpenableFile(arg))
             {
                 filePaths.Add(arg);
             }
         }
     }
 
+    /// <summary>ParseUri has already dropped network and device paths, so File.Exists stays on local disks.</summary>
     private static void ParseGladhenUri(string uriString, List<string> filePaths)
-        => filePaths.AddRange(Services.ActivationProtocol.ParseUri(uriString).Where(File.Exists));
+        => filePaths.AddRange(Services.ActivationProtocol.ParseUri(uriString).Where(IsOpenableFile));
+
+    /// <summary>A file type the app opens, that exists. The type is checked first, so other files are never probed.</summary>
+    private static bool IsOpenableFile(string path)
+        => Services.DocumentService.IsSupportedFile(path) && File.Exists(path);
 
     /// <summary>Releases the pipe server and the single-instance mutex.</summary>
     public static void Cleanup()

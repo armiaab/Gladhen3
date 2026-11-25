@@ -110,6 +110,10 @@
 		<!-- PDFsharp (MIT) replaces iText (AGPL). ~0.9 MB smaller and no copyleft
 		     obligation on a Store-shipped binary. -->
 		<PackageReference Include="PDFsharp" Version="6.2.4" />
+		<!-- PDFsharp 6.2.4 brings System.Security.Cryptography.Pkcs 8.0.1, which has two DoS
+		     advisories (CVE-2026-84008, CVE-2026-70162); 8.0.2 is the fix. Drop this once a
+		     PDFsharp release depends on 8.0.2 or later. -->
+		<PackageReference Include="System.Security.Cryptography.Pkcs" Version="8.0.2" />
 		<PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2270" />
 		<PackageReference Include="Microsoft.WindowsAppSDK" Version="2.3.1" />
 		<PackageReference Include="Serilog" Version="4.4.0" />

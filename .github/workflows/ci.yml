@@ -1,5 +1,8 @@
 # Every push and pull request: the app still builds, the tests pass, the
-# benchmarks still run, and the test/benchmark code keeps its style(9) rules.
+# benchmarks still run, the test/benchmark code keeps its style rules, and no
+# package has a known vulnerability.
+#
+# Actions are pinned to commit SHAs: a tag can be moved to other code, a SHA cannot.
 #
 # The native shell extension needs the C++ workload, which hosted runners
 # have, but it is not built here: the app build only warns when the DLL is
@@ -18,9 +21,9 @@ jobs:
   build-and-test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -35,6 +38,19 @@ jobs:
       - name: Benchmarks (smoke)
         run: dotnet run -c Release --project benchmarks/Gladhen3.Benchmarks -- --filter "*" --job dry
 
+      # After the test and benchmark runs, which restore those projects.
+      - name: Vulnerable packages (direct and transitive)
+        shell: pwsh
+        run: |
+          $found = $false
+          foreach ($project in 'Gladhen3.csproj', 'tests/Gladhen3.Tests', 'benchmarks/Gladhen3.Benchmarks') {
+            $report = dotnet list $project package --vulnerable --include-transitive 2>&1 | Out-String
+            Write-Host $report
+            if ($LASTEXITCODE -ne 0) { throw "dotnet list package failed for $project" }
+            if ($report -match 'has the following vulnerable packages') { $found = $true }
+          }
+          if ($found) { throw 'A package has a known vulnerability; see above.' }
+
       - name: Style (tests, benchmarks)
         run: |
           dotnet format style tests/Gladhen3.Tests/Gladhen3.Tests.csproj --verify-no-changes --severity warn
@@ -42,7 +58,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results
           path: tests/Gladhen3.Tests/TestResults/

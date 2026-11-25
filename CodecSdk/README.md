@@ -65,5 +65,10 @@ built for the other architecture and says why.
 **Add codec…** in Settings copies the DLL into Gladhen3's own data folder and loads it once
 to check it. You can delete the original afterwards. **Remove** deletes Gladhen3's copy.
 
+Only that one DLL is copied, and Windows looks for its dependencies in Gladhen3's own folder
+and in System32, never in the current directory or on `PATH`. Link your libraries statically
+(`/MT`, as the sample does). A codec that needs a DLL Windows does not ship is refused with
+"Windows could not load".
+
 A codec runs inside Gladhen3 with the same access to your files that Gladhen3 has, and a crash
 in it closes the app. Only add codecs you trust.
