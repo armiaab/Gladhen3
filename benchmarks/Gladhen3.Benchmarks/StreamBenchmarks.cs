@@ -29,14 +29,14 @@ public class StreamBenchmarks
         random.NextBytes(payload.AsSpan(0, Size / 2));
         for (i = Size / 2; i < Size; i++)
             payload[i] = (byte)(i / 512);
-        zlib = PdfService.ZlibCompress(payload);
+        zlib = Zlib.Compress(payload);
     }
 
     [Benchmark]
     public uint Adler32()
     {
 
-        return PdfService.Adler32(payload);
+        return Zlib.Adler32(payload);
     }
 
     [Benchmark]
@@ -44,7 +44,7 @@ public class StreamBenchmarks
     {
         uint sum;
 
-        PdfService.TryAdler32OfInflated(zlib, long.MaxValue, out sum);
+        Zlib.TryCalculateChecksum(zlib, long.MaxValue, out sum);
         return sum;
     }
 
@@ -52,6 +52,6 @@ public class StreamBenchmarks
     public int ZlibCompress()
     {
 
-        return PdfService.ZlibCompress(payload).Length;
+        return Zlib.Compress(payload).Length;
     }
 }

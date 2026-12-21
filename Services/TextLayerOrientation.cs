@@ -66,7 +66,7 @@ internal static class TextLayerOrientation
         ArgumentNullException.ThrowIfNull(page);
 
         var reading = new TextLayerReading();
-        var rotate = page.Elements.GetInteger("/Rotate");
+        var rotate = PdfValueReader.ReadInteger(page, "/Rotate");
         var walker = new Walker(reading, rotate % 90 == 0 ? Models.DocumentItem.NormaliseRotation(rotate) : 0, PageArea(page), contentLimit);
         walker.Walk(ContentReader.ReadContent(walker.PageContent(page)), page.Elements.GetDictionary("/Resources") ?? page.Resources, Matrix.Identity, 0);
         return reading;
@@ -134,7 +134,7 @@ internal static class TextLayerOrientation
         public byte[] Decode(PdfDictionary dict)
         {
             var data = dict.Stream?.Value ?? [];
-            var filters = dict.Elements.GetValue("/Filter") switch
+            var filters = PdfValueReader.ReadValue(dict, "/Filter") switch
             {
                 PdfArray chain => chain.Elements.Select(e => e is PdfName name ? name.Value : string.Empty).ToArray(),
                 PdfName name => [name.Value],
@@ -171,7 +171,7 @@ internal static class TextLayerOrientation
             long length;
             try
             {
-                length = PdfService.InflateBounded(zlib, _left, chunk => inflated.Write(chunk));
+                length = Zlib.DecompressWithLimit(zlib, _left, chunk => inflated.Write(chunk));
             }
             catch (InvalidDataException ex)
             {
@@ -183,10 +183,10 @@ internal static class TextLayerOrientation
         }
 
         /// <summary>Content streams almost never use a predictor; one that does has its pixels read instead.</summary>
-        private static bool HasPredictor(PdfDictionary dict) => dict.Elements.GetValue("/DecodeParms") switch
+        private static bool HasPredictor(PdfDictionary dict) => PdfValueReader.ReadValue(dict, "/DecodeParms") switch
         {
-            PdfDictionary parms => parms.Elements.GetInteger("/Predictor") > 1,
-            PdfArray chain => chain.Elements.Any(e => (e is PdfReference r ? r.Value : e) is PdfDictionary p && p.Elements.GetInteger("/Predictor") > 1),
+            PdfDictionary parms => PdfValueReader.ReadInteger(parms, "/Predictor") > 1,
+            PdfArray chain => chain.Elements.Any(e => (e is PdfReference r ? r.Value : e) is PdfDictionary p && PdfValueReader.ReadInteger(p, "/Predictor") > 1),
             _ => false
         };
 
@@ -282,24 +282,47 @@ internal static class TextLayerOrientation
         {
             if (resources?.Elements.GetDictionary("/XObject")?.Elements.GetDictionary(name) is not { } xobject) return;
 
-            switch (PdfService.ReadName(xobject, "/Subtype"))
+            switch (PdfValueReader.ReadName(xobject, "/Subtype"))
             {
                 case "/Image":
                     reading.ImageCoverage += ctm.Area / pageArea;
                     break;
 
                 case "/Form" when depth < MaxFormDepth && xobject.Stream != null:
-                    var matrix = xobject.Elements.GetArray("/Matrix") is { Elements.Count: >= 4 } m
-                        ? new Matrix(m.Elements.GetReal(0), m.Elements.GetReal(1), m.Elements.GetReal(2), m.Elements.GetReal(3))
-                        : Matrix.Identity;
-
                     // A form without resources of its own uses its parent's.
                     Walk(ContentReader.ReadContent(Decode(xobject)),
                         xobject.Elements.GetDictionary("/Resources") ?? resources,
-                        matrix.Then(ctm),
+                        FormMatrix(xobject).Then(ctm),
                         depth + 1);
                     break;
             }
+        }
+
+        /// <summary>
+        /// Returns the rotation and scaling part of a form's /Matrix.
+        /// </summary>
+        /// <remarks>
+        /// A /Matrix has six numbers. Only the first four matter here, because the last two only
+        /// move the form and don't change which way its text runs. If the matrix is missing or
+        /// contains something other than numbers, this returns the identity matrix (no change).
+        /// </remarks>
+        private static Matrix FormMatrix(PdfDictionary form)
+        {
+            var array = form.Elements.GetArray("/Matrix");
+            if (array == null || array.Elements.Count < 4)
+                return Matrix.Identity;
+
+            var values = new double[4];
+            for (var i = 0; i < values.Length; i++)
+            {
+                var value = PdfValueReader.ToNumber(array.Elements[i]);
+                if (value == null)
+                    return Matrix.Identity;
+
+                values[i] = value.Value;
+            }
+
+            return new Matrix(values[0], values[1], values[2], values[3]);
         }
     }
 

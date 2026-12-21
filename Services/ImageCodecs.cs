@@ -211,7 +211,7 @@ public static class ImageCodecs
             }
 
             var predicted = PngPredictor.Apply(samples, width * components, height, components);
-            return new EncodedImage(PdfService.ZlibCompress(predicted), "/FlateDecode", width, height, components, 8, PngOptimum);
+            return new EncodedImage(Zlib.Compress(predicted), "/FlateDecode", width, height, components, 8, PngOptimum);
         }
 
         private static bool IsGrey(byte[] bgra)

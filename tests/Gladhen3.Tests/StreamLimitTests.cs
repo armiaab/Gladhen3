@@ -17,14 +17,14 @@ public sealed class StreamLimitTests
 
         /* RFC 1950's checksum of "Wikipedia", the usual test vector. */
         Assert.Equal(0x11E60398u,
-            PdfService.Adler32(Encoding.ASCII.GetBytes("Wikipedia")));
+            Zlib.Adler32(Encoding.ASCII.GetBytes("Wikipedia")));
     }
 
     [Fact]
     public void Adler32OfEmptyIsOne()
     {
 
-        Assert.Equal(1u, PdfService.Adler32(Array.Empty<byte>()));
+        Assert.Equal(1u, Zlib.Adler32(Array.Empty<byte>()));
     }
 
     /*
@@ -41,11 +41,11 @@ public sealed class StreamLimitTests
         random = new Random(1950);
         payload = new byte[300_000];
         random.NextBytes(payload);
-        zlib = PdfService.ZlibCompress(payload);
+        zlib = Zlib.Compress(payload);
 
-        Assert.True(PdfService.TryAdler32OfInflated(zlib, long.MaxValue,
+        Assert.True(Zlib.TryCalculateChecksum(zlib, long.MaxValue,
             out streamed));
-        Assert.Equal(PdfService.Adler32(payload), streamed);
+        Assert.Equal(Zlib.Adler32(payload), streamed);
     }
 
     [Fact]
@@ -53,9 +53,9 @@ public sealed class StreamLimitTests
     {
         byte[] zlib;
 
-        zlib = PdfService.ZlibCompress(new byte[12345]);
+        zlib = Zlib.Compress(new byte[12345]);
 
-        Assert.Equal(12345, PdfService.InflateBounded(zlib, 12345, null));
+        Assert.Equal(12345, Zlib.DecompressWithLimit(zlib, 12345, null));
     }
 
     /*
@@ -68,11 +68,11 @@ public sealed class StreamLimitTests
         byte[] bomb;
         long seen;
 
-        bomb = PdfService.ZlibCompress(new byte[16 << 20]);
+        bomb = Zlib.Compress(new byte[16 << 20]);
         seen = 0;
 
         Assert.True(bomb.Length < 64 * 1024);
-        Assert.Equal(-1, PdfService.InflateBounded(bomb, 1 << 20,
+        Assert.Equal(-1, Zlib.DecompressWithLimit(bomb, 1 << 20,
             chunk => seen += chunk.Length));
         Assert.True(seen <= 1 << 20);
     }
@@ -82,9 +82,9 @@ public sealed class StreamLimitTests
     {
         byte[] bomb;
 
-        bomb = PdfService.ZlibCompress(new byte[4 << 20]);
+        bomb = Zlib.Compress(new byte[4 << 20]);
 
-        Assert.False(PdfService.TryAdler32OfInflated(bomb, 1 << 20,
+        Assert.False(Zlib.TryCalculateChecksum(bomb, 1 << 20,
             out _));
     }
 }

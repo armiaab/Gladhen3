@@ -196,7 +196,7 @@ public sealed class PdfBuildTests : IDisposable
             if (dict.Elements.GetName("/Filter") != "/FlateDecode")
                 continue;
             raw = dict.Stream.Value;
-            Assert.True(PdfService.TryAdler32OfInflated(raw,
+            Assert.True(Zlib.TryCalculateChecksum(raw,
                 long.MaxValue, out sum));
             Assert.Equal(sum,
                 System.Buffers.Binary.BinaryPrimitives
@@ -205,6 +205,113 @@ public sealed class PdfBuildTests : IDisposable
         }
 
         Assert.True(checkedStreams > 0);
+    }
+
+    // The source PDF has two images whose /Filter is written as an array: one with a single
+    // filter, [/FlateDecode], and one with two filters. Saving must not fail. The single-filter
+    // image gets its missing zlib checksum added, and the two-filter image is copied unchanged.
+    //
+    // assemble = false: the source PDF is the only item, so it is saved as a whole.
+    // assemble = true: a blank page is added, so the output is built page by page instead.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SavesStreamsWhoseFilterIsAnArray(bool assemble)
+    {
+        var source = Path.Combine(dir, "array-filter.pdf");
+        var output = Path.Combine(dir, "array-filter-out.pdf");
+        var samples = new byte[64 * 64];
+        new Random(3).NextBytes(samples);
+        var compressed = Zlib.Compress(samples);
+        var compressedWithoutChecksum = compressed[..^4];
+        var twoFilterData = new byte[] { 0x78, 0xDA, 1, 2, 3, 4, 5 };
+
+        using (var doc = new PdfDocument())
+        {
+            var page = doc.AddPage();
+            var oneFilterImage = AddGrayImage(doc, page, 64, 64, samples);
+            oneFilterImage.Stream!.Value = compressedWithoutChecksum;
+            oneFilterImage.Elements["/Filter"] = new PdfArray(doc, new PdfName("/FlateDecode"));
+
+            var twoFilterImage = new PdfDictionary(doc);
+            twoFilterImage.Elements.SetName("/Type", "/XObject");
+            twoFilterImage.Elements.SetName("/Subtype", "/Image");
+            twoFilterImage.Elements.SetInteger("/Width", 1);
+            twoFilterImage.Elements.SetInteger("/Height", 1);
+            twoFilterImage.Elements.SetInteger("/BitsPerComponent", 8);
+            twoFilterImage.Elements.SetName("/ColorSpace", "/DeviceGray");
+            twoFilterImage.Elements["/Filter"] = new PdfArray(doc, new PdfName("/FlateDecode"), new PdfName("/DCTDecode"));
+            twoFilterImage.CreateStream(twoFilterData);
+            doc.Internals.AddObject(twoFilterImage);
+            page.Resources.Elements.GetDictionary("/XObject")!.Elements["/Im1"] = twoFilterImage.Reference;
+
+            doc.Save(source);
+        }
+
+        var items = new List<DocumentItem> { PageOf(source, 1, 1) };
+        if (assemble)
+            items.Add(Blank());
+
+        PdfService.CreatePdfFromDocuments(items, output);
+
+        var read = PdfReader.Open(output, PdfDocumentOpenMode.Import);
+        Assert.Equal(items.Count, read.PageCount);
+        byte[]? oneFilterOutput = null;
+        byte[]? twoFilterOutput = null;
+        foreach (var obj in read.Internals.GetAllObjects())
+        {
+            if (obj is not PdfDictionary { Stream: not null } dict || dict.Elements.GetArray("/Filter") is not { } filter)
+                continue;
+
+            if (filter.Elements.Count == 1)
+                oneFilterOutput = dict.Stream.Value;
+            else
+                twoFilterOutput = dict.Stream.Value;
+        }
+
+        Assert.NotNull(oneFilterOutput);
+        Assert.Equal(compressed, oneFilterOutput);
+        Assert.Equal(twoFilterData, twoFilterOutput);
+    }
+
+    // A page's /Rotate should be a whole number, but some programs write a decimal such as 90.0.
+    // Rotating such a page must still work on both save paths (see the test above).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TurnsPagesWhoseRotateIsAReal(bool assemble)
+    {
+        var source = Path.Combine(dir, "real-rotate.pdf");
+        var output = Path.Combine(dir, "real-rotate-out.pdf");
+        using (var doc = new PdfDocument())
+        {
+            doc.AddPage().Elements.SetInteger("/Rotate", 270);
+            doc.Save(source);
+        }
+
+        // PDFsharp would save 90.0 as "90", so save "/Rotate 270" and then overwrite those bytes
+        // with "/Rotate 90." ("90." is a valid way to write 90.0 in a PDF). Both strings are the
+        // same length, so the byte positions recorded in the file stay correct.
+        var bytes = File.ReadAllBytes(source);
+        var position = bytes.AsSpan().IndexOf("/Rotate 270"u8);
+        Assert.True(position >= 0);
+        "/Rotate 90."u8.CopyTo(bytes.AsSpan(position));
+        File.WriteAllBytes(source, bytes);
+        using (var check = PdfReader.Open(source, PdfDocumentOpenMode.Import))
+            Assert.IsType<PdfReal>(check.Pages[0].Elements["/Rotate"]);
+
+        var page = PageOf(source, 1, 1);
+        page.Rotation = 90;
+        var items = new List<DocumentItem> { page };
+        if (assemble)
+            items.Add(Blank());
+
+        var result = PdfService.CreatePdfFromDocuments(items, output);
+
+        Assert.Empty(result.SkippedItems);
+        var read = PdfReader.Open(output, PdfDocumentOpenMode.Import);
+        Assert.Equal(items.Count, read.PageCount);
+        Assert.Equal(180, read.Pages[0].Elements.GetInteger("/Rotate"));
     }
 
     [Fact]
@@ -239,7 +346,7 @@ public sealed class PdfBuildTests : IDisposable
         image.Elements.SetInteger("/BitsPerComponent", 8);
         image.Elements.SetName("/ColorSpace", "/DeviceGray");
         image.Elements.SetName("/Filter", "/FlateDecode");
-        image.CreateStream(PdfService.ZlibCompress(samples));
+        image.CreateStream(Zlib.Compress(samples));
         doc.Internals.AddObject(image);
 
         xobjects = new PdfDictionary(doc);
@@ -296,6 +403,26 @@ public sealed class PdfBuildTests : IDisposable
         Assert.Same(before, image.Stream.Value);
     }
 
+    // An image whose entries have unexpected types: /Width and /BitsPerComponent written as
+    // decimals, /Height as a long integer, and /ImageMask as a dictionary instead of true or
+    // false. The image must still be found and recompressed.
+    [Fact]
+    public void RecompressesImageWithOddlyTypedEntries()
+    {
+        var doc = new PdfDocument();
+        var samples = new byte[300 * 200];
+        new Random(9).NextBytes(samples);
+        var image = AddGrayImage(doc, doc.AddPage(), 300, 200, samples);
+        image.Elements["/Width"] = new PdfReal(300);
+        image.Elements["/Height"] = new PdfLongInteger(200);
+        image.Elements["/BitsPerComponent"] = new PdfReal(8);
+        image.Elements["/ImageMask"] = new PdfDictionary(doc);
+        var codec = new CountingCodec();
+
+        Assert.Equal(0, PdfService.CompressDocumentImages(doc, 72, 0.5, codec));
+        Assert.Equal(1, codec.Calls);
+    }
+
     [Fact]
     public void LeavesImageOverPixelLimit()
     {
@@ -318,7 +445,7 @@ public sealed class PdfBuildTests : IDisposable
     private sealed class CountingCodec : IImageCodec
     {
         public readonly byte[] Marker =
-            PdfService.ZlibCompress(new byte[] { 1, 2, 3 });
+            Zlib.Compress(new byte[] { 1, 2, 3 });
         private int calls;
 
         public int Calls => calls;

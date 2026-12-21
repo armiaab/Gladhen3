@@ -26,7 +26,7 @@ public sealed class TextLayerLimitTests
         dict = new PdfDictionary(doc);
         if (deflate)
         {
-            dict.CreateStream(PdfService.ZlibCompress(bytes));
+            dict.CreateStream(Zlib.Compress(bytes));
             dict.Elements.SetName("/Filter", "/FlateDecode");
         }
         else
@@ -152,6 +152,30 @@ public sealed class TextLayerLimitTests
         reading = TextLayerOrientation.Read(page);
         Assert.Equal(14, reading.ByTurn[0]);
         doc.Dispose();
+    }
+
+    // A page whose values have unexpected types: /Rotate written as 90.0, a form /Matrix that
+    // contains a name, /Predictor written as 1.0, and /DecodeParms written inline. Reading the
+    // direction of the page's text must still work.
+    [Fact]
+    public void ReadsOddlyTypedNumbers()
+    {
+        using var doc = new PdfDocument();
+        var page = PageWithForm(doc, 0, 1);
+        page.Elements["/Rotate"] = new PdfReal(90);
+        var form = page.Elements.GetDictionary("/Resources")!.Elements.GetDictionary("/XObject")!.Elements.GetDictionary("/Fm1")!;
+        form.Elements["/Matrix"] = new PdfArray(doc, new PdfName("/X"), new PdfInteger(0), new PdfInteger(0),
+            new PdfInteger(1), new PdfInteger(0), new PdfInteger(0));
+        var parms = new PdfDictionary(doc);
+        parms.Elements["/Predictor"] = new PdfReal(1);
+        form.Elements["/DecodeParms"] = parms;
+
+        var reading = TextLayerOrientation.Read(page);
+
+        // The text is upright on the page, and the page is displayed rotated 90° clockwise, so
+        // rotating it a further 270° makes the text upright again. The broken /Matrix is
+        // ignored, as if the form had no /Matrix at all.
+        Assert.Equal(7, reading.ByTurn[3]);
     }
 
     [Fact]
