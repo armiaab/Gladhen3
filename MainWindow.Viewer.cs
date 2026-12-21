@@ -14,74 +14,124 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Graphics.Imaging;
-using Windows.Storage;
 using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
 
 namespace Gladhen3;
 
-
-/// <summary>The page viewer: one page at a time, any zoom, with the page commands.</summary>
-/// <remarks>
-/// Part of the window rather than a ContentDialog, which WinUI caps at 548 px wide. It
-/// re-renders whenever the zoom needs more pixels.
-/// </remarks>
+// The page viewer: one page at a time, filling the window, at any zoom.
+//
+// The viewer is a panel inside the main window (ViewerPanel in the XAML) rather than a dialog,
+// because WinUI's ContentDialog can't be wider than 548 pixels. While it is open, the page
+// commands (rotate, remove and so on) act on the page it shows.
+//
+// Pages are rendered to a bitmap, and rendered again at a higher resolution whenever the user
+// zooms in far enough that the current bitmap would look blurry. Rendering happens in the
+// background. By the time a render finishes, the user may have moved to another page, so every
+// render checks it is still wanted (IsStillShowing) before it is put on screen.
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001",
-    Justification = "_viewerLoadCts is disposed in CancelViewerLoad each time it is replaced and when the viewer closes; a Window is not IDisposable.")]
+    Justification = "_viewerCancellation is disposed by CancelViewerLoad each time it is replaced and when the viewer closes; a Window is not IDisposable.")]
 public sealed partial class MainWindow
 {
-    private enum ViewerFit { Page, Width, Free }
+    private enum ViewerFit
+    {
+        /// <summary>Zoom so the whole page fits in the window.</summary>
+        Page,
 
-    /// <summary>Largest render edge: about 430 dpi on A4, already ~100 MB as a bitmap.</summary>
+        /// <summary>Zoom so the page's width fits in the window.</summary>
+        Width,
+
+        /// <summary>The zoom the user chose.</summary>
+        Free,
+    }
+
+    /// <summary>
+    /// The largest bitmap the viewer renders, in pixels along the page's longer side. On an A4
+    /// page that is about 430 dpi, and the bitmap takes about 70 MB of memory.
+    /// </summary>
     private const uint MaxRenderEdge = 5000;
 
-    /// <summary>The margin round the page, in the units the zoom applies to.</summary>
+    /// <summary>
+    /// The space around the page, in the same units as the page size. It must match the Margin
+    /// of ViewerSheet in the XAML.
+    /// </summary>
     private const double SheetMargin = 24;
 
+    /// <summary>How much one step of zooming in or out changes the zoom.</summary>
     private const double ZoomStep = 1.25;
+
+    /// <summary>The = / + key on the main keyboard.</summary>
+    private const VirtualKey PlusKey = (VirtualKey)0xBB;
+
+    /// <summary>The - / _ key on the main keyboard.</summary>
+    private const VirtualKey MinusKey = (VirtualKey)0xBD;
 
     /// <summary>The page on show, or null while the viewer is closed.</summary>
     private DocumentItem? _viewerItem;
 
-    /// <summary>The page's position, so removing it moves to the page that took its place.</summary>
+    /// <summary>
+    /// The page's position among all pages. If the page is removed, the viewer moves to the page
+    /// that took its place.
+    /// </summary>
     private int _viewerPosition;
 
     private ViewerFit _viewerFit = ViewerFit.Page;
 
-    /// <summary>The zoom the viewer last set itself, to tell it from one the user chose.</summary>
+    /// <summary>
+    /// The zoom the viewer last set by itself, to tell it apart from a zoom the user chose.
+    /// </summary>
     private double _viewerAppliedZoom = 1;
 
-    /// <summary>Bumped on every page shown; a render finishing after that is discarded.</summary>
+    /// <summary>
+    /// Goes up by one every time a page is shown or the viewer closes. A render that started
+    /// under an older number is out of date.
+    /// </summary>
     private int _viewerVersion;
 
-    /// <summary>UI thread only; disposed by <see cref="CancelViewerLoad"/>.</summary>
-    private CancellationTokenSource? _viewerLoadCts;
+    /// <summary>
+    /// Cancels the loading and rendering of the page on show. Only used on the UI thread, and
+    /// disposed by <see cref="CancelViewerLoad"/>.
+    /// </summary>
+    private CancellationTokenSource? _viewerCancellation;
 
-    /// <summary>The long edge of the bitmap on show, and the most worth rendering.</summary>
+    /// <summary>The longer side, in pixels, of the bitmap on screen. 0 if there is none.</summary>
     private uint _viewerRenderedEdge;
+
+    /// <summary>
+    /// The longest side worth rendering for the page on show: <see cref="MaxRenderEdge"/>
+    /// for a PDF page, and the image's own size for an image. 0 for a blank page.
+    /// </summary>
     private uint _viewerMaxEdge;
 
-    /// <summary>The render in progress: which page version and how large.</summary>
-    private (int Version, uint Edge) _viewerInFlight;
+    /// <summary>The render in progress, if any: for which page version, and how large.</summary>
+    private (int Version, uint Edge) _viewerRenderInProgress;
 
-    private bool _syncingFilmstrip;
+    /// <summary>
+    /// True while the code itself selects a page in the filmstrip, so that the selection change
+    /// isn't mistaken for the user clicking a page.
+    /// </summary>
+    private bool _isSyncingFilmstrip;
 
-    /// <summary>Source PDFs opened while the viewer is open, so paging does not reload them.</summary>
-    private readonly Dictionary<string, Task<Windows.Data.Pdf.PdfDocument>> _viewerDocumentTasks = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Source PDFs opened while the viewer is open, by path, so that moving between pages
+    /// doesn't open the same file again. Cleared when the viewer closes.
+    /// </summary>
+    private readonly Dictionary<string, Task<Windows.Data.Pdf.PdfDocument>> _viewerDocuments = new(StringComparer.OrdinalIgnoreCase);
 
     private bool IsViewerOpen => _viewerItem != null;
 
-    #region Opening and closing
+    // ----- Opening and closing -----
 
     private async Task OpenViewerAsync(DocumentItem item)
     {
-        if (!IsPage(item) || !_documentItems.Contains(item)) return;
+        if (!IsPage(item) || !_documentItems.Contains(item))
+            return;
 
         Filmstrip.ItemsSource ??= _documentItems;
         ViewerPanel.Visibility = Visibility.Visible;
 
-        // "Remove selected" belongs to the page list.
+        // The "N selected" bar belongs to the page list, which the viewer covers.
         SelectionInfoPanel.Visibility = Visibility.Collapsed;
 
         _viewerFit = ViewerFit.Page;
@@ -91,9 +141,14 @@ public sealed partial class MainWindow
         ViewerScroll.Focus(FocusState.Programmatic);
     }
 
+    private void ViewerBack_Click(object sender, RoutedEventArgs e)
+    {
+        CloseViewer();
+    }
+
     private void CloseViewer()
     {
-        var last = _viewerItem;
+        var lastShown = _viewerItem;
         _viewerItem = null;
         _viewerVersion++;
         CancelViewerLoad();
@@ -101,68 +156,57 @@ public sealed partial class MainWindow
         ViewerPanel.Visibility = Visibility.Collapsed;
         ViewerProgress.IsActive = false;
         ReleaseViewerImage();
-        // Windows.Data.Pdf.PdfDocument has no Close/Dispose; dropping the references releases it.
-        lock (_viewerDocumentTasks)
+
+        // Windows.Data.Pdf.PdfDocument can't be closed or disposed. Dropping the references
+        // lets it be released.
+        lock (_viewerDocuments)
         {
-            _viewerDocumentTasks.Clear();
+            _viewerDocuments.Clear();
         }
 
-        // Return to the page that was on show.
-        if (last != null && _documentItems.Contains(last))
+        // Go back to the page that was on show, in the page list.
+        if (lastShown != null && _documentItems.Contains(lastShown))
         {
-            _lastFocusedItem = last;
+            _lastFocusedItem = lastShown;
             var view = ActiveView;
 
             // Select it too, unless the user had several pages selected.
-            if (!_isSelectMode && view.SelectedItems.Count <= 1) view.SelectedItem = last;
+            if (!_isSelectMode && view.SelectedItems.Count <= 1)
+                view.SelectedItem = lastShown;
 
-            view.ScrollIntoView(last);
+            view.ScrollIntoView(lastShown);
             view.UpdateLayout();
-            (view.ContainerFromItem(last) as SelectorItem)?.Focus(FocusState.Programmatic);
+            (view.ContainerFromItem(lastShown) as SelectorItem)?.Focus(FocusState.Programmatic);
         }
 
         UpdateSelectionInfo();
     }
 
-    private void ViewerBack_Click(object sender, RoutedEventArgs e) => CloseViewer();
-
-    /// <summary>Cancels the load in progress and disposes its source.</summary>
-    /// <remarks>Cancelled before disposal, so a render still holding the token just sees it cancelled.</remarks>
+    /// <summary>
+    /// Cancels the loading and rendering in progress.
+    /// </summary>
+    /// <remarks>
+    /// The token is cancelled before it is disposed, so a render that still holds it sees it
+    /// cancelled rather than failing.
+    /// </remarks>
     private void CancelViewerLoad()
     {
-        var cts = _viewerLoadCts;
-        if (cts == null) return;
+        var cancellation = _viewerCancellation;
+        if (cancellation == null)
+            return;
 
-        _viewerLoadCts = null;
-        cts.Cancel();
-        cts.Dispose();
+        _viewerCancellation = null;
+        cancellation.Cancel();
+        cancellation.Dispose();
     }
 
-    private async Task RenderViewerPageSafelyAsync(int version, double zoom)
-    {
-        var item = _viewerItem;
-        if (item == null || version != _viewerVersion || _viewerMaxEdge == 0) return;
-
-        var cancellationToken = _viewerLoadCts?.Token ?? CancellationToken.None;
-        try
-        {
-            await RenderViewerPageAsync(item, version, zoom, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            // Superseded by a newer page or zoom.
-        }
-        catch (Exception ex)
-        {
-            if (version == _viewerVersion && ReferenceEquals(_viewerItem, item))
-                Log.Warning(ex, "Viewer could not render {Name} page {Page}", item.FileName, item.PageNumber);
-        }
-    }
-
-    /// <summary>Shows the page again after a command, or its replacement if it was removed.</summary>
+    /// <summary>
+    /// Shows the page again after a page command, or the page that took its place if it was removed.
+    /// </summary>
     private async Task RefreshViewerAsync()
     {
-        if (_viewerItem == null) return;
+        if (_viewerItem == null)
+            return;
 
         var pages = Pages;
         if (pages.Count == 0)
@@ -176,33 +220,38 @@ public sealed partial class MainWindow
         await ShowInViewerAsync(item, samePage: stillThere);
     }
 
-    #endregion
+    // ----- Showing a page -----
 
-    #region Showing a page
-
+    /// <summary>
+    /// Shows a page in the viewer. Never throws: a page that can't be shown gets a message in
+    /// its place, and the viewer keeps working.
+    /// </summary>
+    /// <param name="samePage">True to keep the scroll position, because the same page is shown again.</param>
     private async Task ShowInViewerAsync(DocumentItem item, bool samePage)
     {
         var version = ++_viewerVersion;
         CancelViewerLoad();
-        var loadCts = _viewerLoadCts = new CancellationTokenSource();
-        var cancellationToken = loadCts.Token;
+        var cancellation = _viewerCancellation = new CancellationTokenSource();
+        var cancellationToken = cancellation.Token;
         _viewerItem = item;
 
         var pages = Pages;
         var position = 0;
-        while (position < pages.Count && !ReferenceEquals(pages[position], item)) position++;
+        while (position < pages.Count && !ReferenceEquals(pages[position], item))
+            position++;
+
         _viewerPosition = Math.Min(position, Math.Max(0, pages.Count - 1));
-        UpdateViewerChrome(pages);
+        UpdateViewerControls(pages);
 
         ReleaseViewerImage();
         ViewerMessage.Visibility = Visibility.Collapsed;
         ViewerProgress.IsActive = true;
 
-        // A page that will not render says so in place; the viewer keeps working.
         try
         {
             var (width, height, maxEdge) = await MeasureViewerPageAsync(item, cancellationToken);
-            if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+            if (!IsStillShowing(item, version, cancellationToken))
+                return;
 
             _viewerRenderedEdge = 0;
             _viewerMaxEdge = maxEdge;
@@ -211,7 +260,8 @@ public sealed partial class MainWindow
             ViewerScroll.UpdateLayout();
 
             var zoom = _viewerFit == ViewerFit.Free ? ViewerScroll.ZoomFactor : ApplyViewerFit();
-            if (!samePage) ViewerScroll.ChangeView(0, 0, null, disableAnimation: true);
+            if (!samePage)
+                ViewerScroll.ChangeView(0, 0, null, disableAnimation: true);
 
             if (item.Type == DocumentType.BlankPage)
             {
@@ -223,11 +273,12 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException)
         {
-            // Superseded by another page or cancelled.
+            // Another page was shown, or the viewer closed.
         }
         catch (Exception ex)
         {
-            if (version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+            if (!IsStillShowing(item, version, cancellationToken))
+                return;
 
             Log.Warning(ex, "Viewer could not show {Name} page {Page}", item.FileName, item.PageNumber);
             ReleaseViewerImage();
@@ -235,8 +286,20 @@ public sealed partial class MainWindow
         }
         finally
         {
-            if (version == _viewerVersion) ViewerProgress.IsActive = false;
+            if (version == _viewerVersion)
+                ViewerProgress.IsActive = false;
         }
+    }
+
+    /// <summary>
+    /// True if <paramref name="item"/> is still the page on show, as it was when this load
+    /// started. A load or render that finishes after the viewer has moved on must not be shown.
+    /// </summary>
+    private bool IsStillShowing(DocumentItem item, int version, CancellationToken cancellationToken)
+    {
+        return !cancellationToken.IsCancellationRequested
+            && version == _viewerVersion
+            && ReferenceEquals(_viewerItem, item);
     }
 
     private void ShowViewerMessage(string text)
@@ -245,7 +308,11 @@ public sealed partial class MainWindow
         ViewerMessage.Visibility = Visibility.Visible;
     }
 
-    private void UpdateViewerChrome(IReadOnlyList<DocumentItem> pages)
+    /// <summary>
+    /// Updates everything around the page: the title, the details line, "page N of M", the
+    /// buttons and the filmstrip.
+    /// </summary>
+    private void UpdateViewerControls(IReadOnlyList<DocumentItem> pages)
     {
         var item = _viewerItem!;
 
@@ -256,10 +323,11 @@ public sealed partial class MainWindow
         {
             DocumentType.PdfPage => string.Format(_resourceLoader.GetString("ViewerDetailsPdfPage"), item.PageNumber, item.TotalPages, item.FileSize),
             DocumentType.BlankPage => _resourceLoader.GetString("ViewerDetailsBlank"),
-            _ => item.FileSize
+            _ => item.FileSize,
         };
         if (item.Rotation != 0)
             details += " · " + string.Format(_resourceLoader.GetString("ViewerDetailsTurned"), item.Rotation);
+
         ViewerDetails.Text = details;
 
         ViewerCounter.Text = string.Format(_resourceLoader.GetString("ViewerCounterFormat"), _viewerPosition + 1, pages.Count);
@@ -271,7 +339,10 @@ public sealed partial class MainWindow
         SyncFilmstrip();
     }
 
-    /// <summary>The page's turned size at 100%, and the most pixels worth rendering.</summary>
+    /// <summary>
+    /// The page's size at 100% zoom, rotated the way it will be saved, and the longest side
+    /// worth rendering.
+    /// </summary>
     private async Task<(double Width, double Height, uint MaxEdge)> MeasureViewerPageAsync(DocumentItem item, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -282,11 +353,12 @@ public sealed partial class MainWindow
         {
             case DocumentType.PdfPage:
             {
-                var document = await ViewerDocumentAsync(item, cancellationToken);
+                var document = await GetViewerPdfAsync(item, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 using var page = document.GetPage((uint)(item.PageNumber - 1));
 
-                // In DIPs, already turned by the page's own /Rotate.
+                // page.Size is in device-independent pixels (1/96 inch), and already includes
+                // the page's own /Rotate.
                 (width, height) = (page.Size.Width, page.Size.Height);
                 maxEdge = MaxRenderEdge;
                 break;
@@ -294,57 +366,107 @@ public sealed partial class MainWindow
 
             case DocumentType.Image:
             {
-                // Not StorageFile: see OffUiStorage.
+                // Opened with OffUiStorage, because StorageFile on the UI thread can crash the
+                // app (see OffUiStorage for details).
                 using var stream = await OffUiStorage.OpenReadAsync(item.FilePath, cancellationToken);
                 var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellationToken);
+
+                // "Oriented" sizes include the photo's EXIF rotation.
                 (width, height) = (decoder.OrientedPixelWidth, decoder.OrientedPixelHeight);
                 maxEdge = Math.Min(MaxRenderEdge, Math.Max(decoder.PixelWidth, decoder.PixelHeight));
                 break;
             }
 
             default:
-                // A4 stands in; when saved, a blank page takes the size of the page before it.
+                // The viewer shows a blank page at A4 size (in 1/96 inch). When the PDF is
+                // saved, it takes the size of the page before it.
                 (width, height) = (210 / 25.4 * 96, 297 / 25.4 * 96);
                 maxEdge = 0;
                 break;
         }
 
-        return item.Rotation is 90 or 270 ? (height, width, maxEdge) : (width, height, maxEdge);
+        // Add the rotation the user chose.
+        if (item.Rotation is 90 or 270)
+            return (height, width, maxEdge);
+
+        return (width, height, maxEdge);
     }
 
-    private async Task<Windows.Data.Pdf.PdfDocument> ViewerDocumentAsync(DocumentItem item, CancellationToken cancellationToken)
+    /// <summary>
+    /// The page's source PDF, opened once while the viewer is open.
+    /// </summary>
+    private async Task<Windows.Data.Pdf.PdfDocument> GetViewerPdfAsync(DocumentItem item, CancellationToken cancellationToken)
     {
         var path = item.SourcePdfPath ?? item.FilePath;
-        Task<Windows.Data.Pdf.PdfDocument> loadTask;
-        lock (_viewerDocumentTasks)
+        Task<Windows.Data.Pdf.PdfDocument> loading;
+        lock (_viewerDocuments)
         {
-            if (!_viewerDocumentTasks.TryGetValue(path, out loadTask!) || loadTask.IsFaulted)
+            if (!_viewerDocuments.TryGetValue(path, out loading!) || loading.IsFaulted)
             {
-                // Shared by every page of the file, so it is not cancelled with one page.
-                loadTask = OffUiStorage.LoadPdfAsync(path, CancellationToken.None);
-                _viewerDocumentTasks[path] = loadTask;
+                // Every page of the file shares this, so it isn't cancelled with any one page.
+                loading = OffUiStorage.LoadPdfAsync(path, CancellationToken.None);
+                _viewerDocuments[path] = loading;
             }
         }
-        return await loadTask.WaitAsync(cancellationToken);
+
+        return await loading.WaitAsync(cancellationToken);
     }
 
-    /// <summary>Renders the page sharp at <paramref name="zoom"/>, unless the current bitmap already is.</summary>
+    /// <summary>
+    /// Renders the page again if the zoom needs a sharper bitmap. Never throws, so it can be
+    /// started without waiting for it, as zoom changes do.
+    /// </summary>
+    private async Task TryRenderViewerPageAsync(int version, double zoom)
+    {
+        var item = _viewerItem;
+        if (item == null || version != _viewerVersion || _viewerMaxEdge == 0)
+            return;
+
+        var cancellationToken = _viewerCancellation?.Token ?? CancellationToken.None;
+        try
+        {
+            await RenderViewerPageAsync(item, version, zoom, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Another page was shown, or the zoom changed again.
+        }
+        catch (Exception ex)
+        {
+            // The page keeps its current bitmap. Only log it if it is still the page on show.
+            if (IsStillShowing(item, version, CancellationToken.None))
+                Log.Warning(ex, "Viewer could not render {Name} page {Page}", item.FileName, item.PageNumber);
+        }
+    }
+
+    /// <summary>
+    /// Renders the page sharp enough for <paramref name="zoom"/> and puts it on screen, unless
+    /// the bitmap already on screen is sharp enough.
+    /// </summary>
     private async Task RenderViewerPageAsync(DocumentItem item, int version, double zoom, CancellationToken cancellationToken)
     {
-        if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
-        if (item.Type == DocumentType.BlankPage || _viewerMaxEdge == 0) return;
+        if (!IsStillShowing(item, version, cancellationToken))
+            return;
 
-        // Never below the layout size: the ScrollViewer zooms after layout, so a smaller bitmap
-        // would be resampled twice and text would blur.
+        if (item.Type == DocumentType.BlankPage || _viewerMaxEdge == 0)
+            return;
+
+        // The bitmap is never smaller than the page's size on screen at 100%. The ScrollViewer
+        // applies the zoom after layout, so a smaller bitmap would be scaled up and then down
+        // again, and the text would blur.
         var scale = ViewerScroll.XamlRoot?.RasterizationScale ?? 1.0;
-        var needed = Math.Max(ViewerSheet.Width, ViewerSheet.Height) * Math.Max(zoom, 1.0) * scale;
-        var edge = (uint)Math.Clamp(Math.Ceiling(needed), 64, _viewerMaxEdge);
+        var neededPixels = Math.Max(ViewerSheet.Width, ViewerSheet.Height) * Math.Max(zoom, 1.0) * scale;
+        var edge = (uint)Math.Clamp(Math.Ceiling(neededPixels), 64, _viewerMaxEdge);
 
-        // Skip renders that gain only a few pixels, or that one already in progress covers.
-        if (_viewerRenderedEdge > 0 && edge <= _viewerRenderedEdge * 1.1) return;
-        if (_viewerInFlight.Version == version && _viewerInFlight.Edge >= edge) return;
+        // Skip the render if it would be at most 10% bigger than the bitmap on screen, or if a
+        // render at least this big is already running.
+        if (_viewerRenderedEdge > 0 && edge <= _viewerRenderedEdge * 1.1)
+            return;
 
-        _viewerInFlight = (version, edge);
+        if (_viewerRenderInProgress.Version == version && _viewerRenderInProgress.Edge >= edge)
+            return;
+
+        _viewerRenderInProgress = (version, edge);
         SoftwareBitmap bitmap;
         try
         {
@@ -352,23 +474,27 @@ public sealed partial class MainWindow
         }
         finally
         {
-            if (_viewerInFlight == (version, edge)) _viewerInFlight = default;
+            if (_viewerRenderInProgress == (version, edge))
+                _viewerRenderInProgress = default;
         }
 
-        // The source copies the pixels, so the bitmap goes either way; the source goes too unless
-        // it is shown. Cancellation can land on either await.
+        // SetBitmapAsync copies the pixels, so the bitmap is disposed either way. The new
+        // source is disposed too, unless it ends up on screen. The page can change during
+        // either await, so the check is repeated after each.
         SoftwareBitmapSource? source = null;
         try
         {
             using (bitmap)
             {
-                if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+                if (!IsStillShowing(item, version, cancellationToken))
+                    return;
 
                 source = new SoftwareBitmapSource();
                 await source.SetBitmapAsync(bitmap).AsTask(cancellationToken);
             }
 
-            if (cancellationToken.IsCancellationRequested || version != _viewerVersion || !ReferenceEquals(_viewerItem, item)) return;
+            if (!IsStillShowing(item, version, cancellationToken))
+                return;
 
             var previous = ViewerImage.Source as SoftwareBitmapSource;
             ViewerImage.Source = source;
@@ -385,7 +511,10 @@ public sealed partial class MainWindow
             edge, ViewerSheet.Width, ViewerSheet.Height, zoom, scale);
     }
 
-    /// <summary>The page, turned as it will be saved, <paramref name="edge"/> pixels on its long side.</summary>
+    /// <summary>
+    /// Renders the page as a bitmap <paramref name="edge"/> pixels along its longer side,
+    /// rotated the way it will be saved.
+    /// </summary>
     private async Task<SoftwareBitmap> RenderPageBitmapAsync(DocumentItem item, uint edge, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -395,12 +524,12 @@ public sealed partial class MainWindow
             90 => BitmapRotation.Clockwise90Degrees,
             180 => BitmapRotation.Clockwise180Degrees,
             270 => BitmapRotation.Clockwise270Degrees,
-            _ => BitmapRotation.None
+            _ => BitmapRotation.None,
         };
 
         if (item.Type == DocumentType.PdfPage)
         {
-            var document = await ViewerDocumentAsync(item, cancellationToken);
+            var document = await GetViewerPdfAsync(item, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             using var page = document.GetPage((uint)(item.PageNumber - 1));
             var scale = edge / Math.Max(page.Size.Width, page.Size.Height);
@@ -410,8 +539,9 @@ public sealed partial class MainWindow
             {
                 DestinationWidth = (uint)Math.Max(1, Math.Round(page.Size.Width * scale)),
                 DestinationHeight = (uint)Math.Max(1, Math.Round(page.Size.Height * scale)),
-                // BMP: no compression cost either way.
-                BitmapEncoderId = BitmapEncoder.BmpEncoderId
+
+                // BMP isn't compressed, so it is the quickest to write and read back.
+                BitmapEncoderId = BitmapEncoder.BmpEncoderId,
             }).AsTask(cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -427,7 +557,8 @@ public sealed partial class MainWindow
         using var stream = await OffUiStorage.OpenReadAsync(item.FilePath, cancellationToken);
         var imageDecoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellationToken);
 
-        // Scale from the stored size; a uniform scale is unaffected by the EXIF turn.
+        // The scale is worked out from the image's stored size. Its EXIF rotation doesn't
+        // change the result, because the image is scaled by the same amount in both directions.
         var fit = Math.Min(1.0, edge / (double)Math.Max(imageDecoder.PixelWidth, imageDecoder.PixelHeight));
         return await imageDecoder.GetSoftwareBitmapAsync(
             BitmapPixelFormat.Bgra8,
@@ -437,13 +568,19 @@ public sealed partial class MainWindow
                 ScaledWidth = (uint)Math.Max(1, Math.Round(imageDecoder.PixelWidth * fit)),
                 ScaledHeight = (uint)Math.Max(1, Math.Round(imageDecoder.PixelHeight * fit)),
                 InterpolationMode = BitmapInterpolationMode.Fant,
-                Rotation = rotation
+                Rotation = rotation,
             },
             ExifOrientationMode.RespectExifOrientation,
             ColorManagementMode.ColorManageToSRgb).AsTask(cancellationToken);
     }
 
-    /// <remarks>Disposed explicitly: the pixels are unmanaged memory the GC does not see.</remarks>
+    /// <summary>
+    /// Removes the bitmap from the screen and frees it.
+    /// </summary>
+    /// <remarks>
+    /// It is disposed explicitly because its pixels are in unmanaged memory, which the garbage
+    /// collector doesn't see, so it might keep large bitmaps around for a long time.
+    /// </remarks>
     private void ReleaseViewerImage()
     {
         if (ViewerImage.Source is SoftwareBitmapSource source)
@@ -451,59 +588,90 @@ public sealed partial class MainWindow
             ViewerImage.Source = null;
             source.Dispose();
         }
+
         _viewerRenderedEdge = 0;
         _viewerMaxEdge = 0;
-        _viewerInFlight = default;
+        _viewerRenderInProgress = default;
     }
 
-    #endregion
+    // ----- Moving between pages -----
 
-    #region Moving between pages
+    private async void ViewerPrevious_Click(object sender, RoutedEventArgs e)
+    {
+        await MoveViewerToAsync(_viewerPosition - 1);
+    }
 
-    private async Task StepViewerAsync(int delta)
+    private async void ViewerNext_Click(object sender, RoutedEventArgs e)
+    {
+        await MoveViewerToAsync(_viewerPosition + 1);
+    }
+
+    /// <summary>
+    /// Shows the page at <paramref name="position"/>, or the first or last page if it is out of range.
+    /// </summary>
+    private async Task MoveViewerToAsync(int position)
     {
         var pages = Pages;
-        if (pages.Count == 0) return;
+        if (pages.Count == 0)
+            return;
 
-        var target = pages[Math.Clamp(_viewerPosition + delta, 0, pages.Count - 1)];
-        if (target != _viewerItem) await ShowInViewerAsync(target, samePage: false);
+        var target = pages[Math.Clamp(position, 0, pages.Count - 1)];
+        if (target != _viewerItem)
+            await ShowInViewerAsync(target, samePage: false);
     }
 
-    private async void ViewerPrevious_Click(object sender, RoutedEventArgs e) => await StepViewerAsync(-1);
-
-    private async void ViewerNext_Click(object sender, RoutedEventArgs e) => await StepViewerAsync(1);
-
+    /// <summary>
+    /// Clicking a page in the filmstrip shows it.
+    /// </summary>
     private async void Filmstrip_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncingFilmstrip || !IsViewerOpen) return;
+        if (_isSyncingFilmstrip || !IsViewerOpen)
+            return;
 
         if (Filmstrip.SelectedItem is DocumentItem item && IsPage(item) && item != _viewerItem)
+        {
             await ShowInViewerAsync(item, samePage: false);
+        }
         else
-            SyncFilmstrip(); // a divider was clicked: the selection goes back to the page on show
+        {
+            // A section divider was clicked: select the page on show again.
+            SyncFilmstrip();
+        }
     }
 
+    /// <summary>
+    /// Selects the page on show in the filmstrip, and scrolls to it.
+    /// </summary>
     private void SyncFilmstrip()
     {
-        _syncingFilmstrip = true;
+        _isSyncingFilmstrip = true;
         try
         {
             Filmstrip.SelectedItem = _viewerItem;
-            if (_viewerItem != null) Filmstrip.ScrollIntoView(_viewerItem);
+            if (_viewerItem != null)
+                Filmstrip.ScrollIntoView(_viewerItem);
         }
         finally
         {
-            _syncingFilmstrip = false;
+            _isSyncingFilmstrip = false;
         }
     }
 
-    /// <summary>Page keys, handled before the ScrollViewer can use Left/Right to scroll.</summary>
+    /// <summary>
+    /// Keyboard shortcuts in the viewer.
+    /// </summary>
+    /// <remarks>
+    /// This handles keys on their way down to the focused control (the "preview" event), before
+    /// the ScrollViewer can use them. Left and Right change page only while the whole width of
+    /// the page is visible; when zoomed in, they scroll as usual.
+    /// </remarks>
     private async void ViewerPanel_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!IsViewerOpen) return;
+        if (!IsViewerOpen)
+            return;
 
         var control = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
-        var fitsAcross = ViewerScroll.ScrollableWidth < 1;
+        var wholeWidthVisible = ViewerScroll.ScrollableWidth < 1;
 
         switch (e.Key)
         {
@@ -513,35 +681,35 @@ public sealed partial class MainWindow
                 break;
 
             case VirtualKey.PageDown:
-            case VirtualKey.Right when fitsAcross && !control:
+            case VirtualKey.Right when wholeWidthVisible && !control:
                 e.Handled = true;
-                await StepViewerAsync(1);
+                await MoveViewerToAsync(_viewerPosition + 1);
                 break;
 
             case VirtualKey.PageUp:
-            case VirtualKey.Left when fitsAcross && !control:
+            case VirtualKey.Left when wholeWidthVisible && !control:
                 e.Handled = true;
-                await StepViewerAsync(-1);
+                await MoveViewerToAsync(_viewerPosition - 1);
                 break;
 
             case VirtualKey.Home when !control:
                 e.Handled = true;
-                await StepViewerAsync(int.MinValue / 2);
+                await MoveViewerToAsync(0);
                 break;
 
             case VirtualKey.End when !control:
                 e.Handled = true;
-                await StepViewerAsync(int.MaxValue / 2);
+                await MoveViewerToAsync(Pages.Count - 1);
                 break;
 
             case VirtualKey.Add:
-            case (VirtualKey)0xBB: // = and +
+            case PlusKey:
                 e.Handled = true;
                 ZoomViewerBy(ZoomStep);
                 break;
 
             case VirtualKey.Subtract:
-            case (VirtualKey)0xBD: // - and _
+            case MinusKey:
                 e.Handled = true;
                 ZoomViewerBy(1 / ZoomStep);
                 break;
@@ -554,20 +722,50 @@ public sealed partial class MainWindow
         }
     }
 
-    #endregion
+    // ----- Zoom -----
 
-    #region Zoom
+    private void ViewerZoomIn_Click(object sender, RoutedEventArgs e)
+    {
+        ZoomViewerBy(ZoomStep);
+    }
 
-    /// <summary>Zooms to fit the page or its width, and returns the zoom it chose.</summary>
+    private void ViewerZoomOut_Click(object sender, RoutedEventArgs e)
+    {
+        ZoomViewerBy(1 / ZoomStep);
+    }
+
+    private void ViewerFitPage_Click(object sender, RoutedEventArgs e)
+    {
+        SetViewerFit(ViewerFit.Page);
+    }
+
+    private void ViewerFitWidth_Click(object sender, RoutedEventArgs e)
+    {
+        SetViewerFit(ViewerFit.Width);
+    }
+
+    private void SetViewerFit(ViewerFit fit)
+    {
+        _viewerFit = fit;
+        UpdateFitToggles();
+        var zoom = ApplyViewerFit();
+        _ = TryRenderViewerPageAsync(_viewerVersion, zoom);
+    }
+
+    /// <summary>
+    /// Zooms to fit the page or its width, as <see cref="_viewerFit"/> says.
+    /// </summary>
+    /// <returns>The zoom it chose.</returns>
     private double ApplyViewerFit()
     {
         var viewportWidth = ViewerScroll.ViewportWidth > 0 ? ViewerScroll.ViewportWidth : ViewerScroll.ActualWidth;
         var viewportHeight = ViewerScroll.ViewportHeight > 0 ? ViewerScroll.ViewportHeight : ViewerScroll.ActualHeight;
-        if (viewportWidth <= 0 || viewportHeight <= 0 || ViewerSheet.Width <= 0) return ViewerScroll.ZoomFactor;
+        if (viewportWidth <= 0 || viewportHeight <= 0 || ViewerSheet.Width <= 0)
+            return ViewerScroll.ZoomFactor;
 
-        var across = viewportWidth / (ViewerSheet.Width + (2 * SheetMargin));
-        var down = viewportHeight / (ViewerSheet.Height + (2 * SheetMargin));
-        var zoom = _viewerFit == ViewerFit.Width ? across : Math.Min(across, down);
+        var fitWidth = viewportWidth / (ViewerSheet.Width + (2 * SheetMargin));
+        var fitHeight = viewportHeight / (ViewerSheet.Height + (2 * SheetMargin));
+        var zoom = _viewerFit == ViewerFit.Width ? fitWidth : Math.Min(fitWidth, fitHeight);
         zoom = Math.Clamp(zoom, ViewerScroll.MinZoomFactor, ViewerScroll.MaxZoomFactor);
 
         _viewerAppliedZoom = zoom;
@@ -576,40 +774,30 @@ public sealed partial class MainWindow
         return zoom;
     }
 
-    private void SetViewerFit(ViewerFit fit)
-    {
-        _viewerFit = fit;
-        UpdateFitToggles();
-        var zoom = ApplyViewerFit();
-        _ = RenderViewerPageSafelyAsync(_viewerVersion, zoom);
-    }
-
-    /// <summary>Zooms about the centre of the view.</summary>
+    /// <summary>
+    /// Zooms in or out by <paramref name="factor"/>, keeping the middle of the view in place.
+    /// </summary>
     private void ZoomViewerBy(double factor)
     {
         var current = ViewerScroll.ZoomFactor;
         var zoom = Math.Clamp(current * factor, ViewerScroll.MinZoomFactor, ViewerScroll.MaxZoomFactor);
 
-        var centreX = (ViewerScroll.HorizontalOffset + (ViewerScroll.ViewportWidth / 2)) / current;
-        var centreY = (ViewerScroll.VerticalOffset + (ViewerScroll.ViewportHeight / 2)) / current;
+        // The middle of the view, in unzoomed page coordinates.
+        var middleX = (ViewerScroll.HorizontalOffset + (ViewerScroll.ViewportWidth / 2)) / current;
+        var middleY = (ViewerScroll.VerticalOffset + (ViewerScroll.ViewportHeight / 2)) / current;
 
         _viewerFit = ViewerFit.Free;
         UpdateFitToggles();
         ViewerScroll.ChangeView(
-            Math.Max(0, (centreX * zoom) - (ViewerScroll.ViewportWidth / 2)),
-            Math.Max(0, (centreY * zoom) - (ViewerScroll.ViewportHeight / 2)),
+            Math.Max(0, (middleX * zoom) - (ViewerScroll.ViewportWidth / 2)),
+            Math.Max(0, (middleY * zoom) - (ViewerScroll.ViewportHeight / 2)),
             (float)zoom);
     }
 
-    private void ViewerZoomIn_Click(object sender, RoutedEventArgs e) => ZoomViewerBy(ZoomStep);
-
-    private void ViewerZoomOut_Click(object sender, RoutedEventArgs e) => ZoomViewerBy(1 / ZoomStep);
-
-    private void ViewerFitPage_Click(object sender, RoutedEventArgs e) => SetViewerFit(ViewerFit.Page);
-
-    private void ViewerFitWidth_Click(object sender, RoutedEventArgs e) => SetViewerFit(ViewerFit.Width);
-
-    /// <summary>Double-click zooms in on that spot; again fits the page.</summary>
+    /// <summary>
+    /// Double-clicking the page zooms in 2.5 times on that spot. Double-clicking again fits the
+    /// whole page.
+    /// </summary>
     private void ViewerSheet_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         e.Handled = true;
@@ -633,31 +821,43 @@ public sealed partial class MainWindow
 
     private void ViewerScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
-        if (!IsViewerOpen) return;
+        if (!IsViewerOpen)
+            return;
 
         var zoom = ViewerScroll.ZoomFactor;
         UpdateZoomText(zoom);
-        if (e.IsIntermediate) return;
 
-        // Ctrl+wheel or pinch: the user's zoom, so stop fitting.
+        // Wait until a zoom or scroll gesture has finished.
+        if (e.IsIntermediate)
+            return;
+
+        // A zoom the viewer didn't set came from the user (Ctrl+mouse wheel or a pinch), so
+        // stop fitting the page.
         if (_viewerFit != ViewerFit.Free && Math.Abs(zoom - _viewerAppliedZoom) > 0.01)
         {
             _viewerFit = ViewerFit.Free;
             UpdateFitToggles();
         }
 
-        _ = RenderViewerPageSafelyAsync(_viewerVersion, zoom);
+        _ = TryRenderViewerPageAsync(_viewerVersion, zoom);
     }
 
+    /// <summary>
+    /// Keeps fitting the page, or its width, as the window is resized.
+    /// </summary>
     private void ViewerScroll_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (!IsViewerOpen || _viewerFit == ViewerFit.Free) return;
+        if (!IsViewerOpen || _viewerFit == ViewerFit.Free)
+            return;
 
         var zoom = ApplyViewerFit();
-        _ = RenderViewerPageSafelyAsync(_viewerVersion, zoom);
+        _ = TryRenderViewerPageAsync(_viewerVersion, zoom);
     }
 
-    private void UpdateZoomText(double zoom) => ViewerZoomText.Text = $"{Math.Round(zoom * 100)}%";
+    private void UpdateZoomText(double zoom)
+    {
+        ViewerZoomText.Text = $"{Math.Round(zoom * 100)}%";
+    }
 
     private void UpdateFitToggles()
     {
@@ -665,13 +865,16 @@ public sealed partial class MainWindow
         ViewerFitWidthToggle.IsChecked = _viewerFit == ViewerFit.Width;
     }
 
-    #endregion
+    // ----- Opening the file in another app -----
 
+    /// <summary>
+    /// Opens the page's file in the default app for its type, for example the user's PDF reader.
+    /// </summary>
     private async void ViewerOpen_Click(object sender, RoutedEventArgs e)
     {
-        if (_viewerItem is not { } item || string.IsNullOrEmpty(item.FilePath)) return;
+        if (_viewerItem is not { } item || string.IsNullOrEmpty(item.FilePath))
+            return;
 
-        // Event-handler boundary; report the failure so the button does not seem dead.
         try
         {
             var file = await OffUiStorage.GetFileAsync(item.FilePath);
@@ -679,6 +882,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
+            // Say that it failed, so the button doesn't just seem to do nothing.
             Log.Error(ex, "Could not open {Path} in another application", item.FilePath);
             StatusTextBlock.Text = _resourceLoader.GetString("StatusUnexpectedError");
         }

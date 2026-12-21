@@ -69,7 +69,7 @@ public sealed partial class MainWindow
         }
 
         _viewerPosition = index;
-        UpdateViewerChrome(pages);
+        UpdateViewerControls(pages);
     }
 
     private void ReplaceAllDocumentItems(IReadOnlyList<DocumentItem> items, IReadOnlyCollection<DocumentItem>? selectionToRestore = null)
@@ -289,6 +289,23 @@ public sealed partial class MainWindow
 
         UpdateUIState();
         StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusRemovedPages"), items.Count(IsPage));
+    }
+
+    /// <summary>
+    /// Removes every page and section divider, as one undo step.
+    /// </summary>
+    private void RemoveAll_Click(object sender, RoutedEventArgs e)
+    {
+        var count = _documentItems.Count;
+        if (count > 0)
+            RecordUndo();
+
+        _documentItems.Clear();
+        UpdateUIState();
+
+        StatusTextBlock.Text = count > 0
+            ? string.Format(_resourceLoader.GetString("StatusRemovedPages"), count)
+            : _resourceLoader.GetString("StatusNoPagesToRemove");
     }
 
     /// <summary>
