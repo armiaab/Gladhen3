@@ -36,7 +36,7 @@ public sealed partial class MainWindow
 
     private void DocumentItems_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        // The cached list of pages (see Pages in MainWindow.Sections.cs) is out of date.
+        // The cached list of pages (see Pages in MainWindow.xaml.cs) is out of date.
         _pagesCache = null;
 
         if (e.Action == NotifyCollectionChangedAction.Move)

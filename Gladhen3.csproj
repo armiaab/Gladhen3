@@ -50,13 +50,9 @@
 	</PropertyGroup>
 	<ItemGroup>
 	  <Compile Remove=".github\**" />
-	  <Compile Remove="Gladhen3.Tests\**" />
 	  <EmbeddedResource Remove=".github\**" />
-	  <EmbeddedResource Remove="Gladhen3.Tests\**" />
 	  <None Remove=".github\**" />
-	  <None Remove="Gladhen3.Tests\**" />
 	  <Page Remove=".github\**" />
-	  <Page Remove="Gladhen3.Tests\**" />
 	  <!-- Test and benchmark projects: separate assemblies that link these sources. -->
 	  <Compile Remove="tests\**;benchmarks\**" />
 	  <EmbeddedResource Remove="tests\**;benchmarks\**" />
@@ -72,7 +68,6 @@
 
 	<ItemGroup>
 		<Content Include="Assets\SplashScreen.scale-200.png" />
-		<Content Include="Assets\LockScreenLogo.scale-200.png" />
 		<Content Include="Assets\Square150x150Logo.scale-200.png" />
 		<Content Include="Assets\Square44x44Logo.scale-200.png" />
 		<Content Include="Assets\Square44x44Logo.targetsize-24_altform-unplated.png" />
@@ -125,7 +120,8 @@
 
 		<!-- SIZE: WindowsAppSDK 2.3.1 transitively drags DirectML.dll + onnxruntime.dll for
 		     win-x64, win-arm64 AND win-arm64ec into EVERY package (~49 MB compressed each,
-		     ~82% of the whole payload). This app contains no ML code whatsoever. -->
+		     ~82% of the whole payload). Normalize runs its model on the
+		     Windows ML that is built into Windows, so it needs none of this. -->
 		<PackageReference Include="Microsoft.WindowsAppSDK.ML" Version="2.1.74" ExcludeAssets="all" />
 		<PackageReference Include="Microsoft.WindowsAppSDK.AI" Version="2.3.4" ExcludeAssets="all" />
 		<PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="2.1.74" ExcludeAssets="all" />
@@ -195,10 +191,6 @@
 		<GenerateTemporaryStoreCertificate>True</GenerateTemporaryStoreCertificate>
 	</PropertyGroup>
 
-	<!-- SIZE: iText 9.x ships all 12 modules in one NuGet package. Gladhen3 only touches
-	     iText.IO.Image, iText.Kernel.Pdf and iText.Kernel.Pdf.Canvas. Drop the rest.
-	     itext.commons + itext.bouncy-castle-connector stay: kernel loads them at runtime
-	     (encrypted / signed PDF handling). -->
 	<ItemGroup>
 	  <PRIResource Remove=".github\**" />
 	</ItemGroup>

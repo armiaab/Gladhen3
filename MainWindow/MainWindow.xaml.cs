@@ -26,11 +26,14 @@ namespace Gladhen3;
 ///   the Settings/About/Log menu items, and small helpers used everywhere.
 /// - MainWindow.AddingFiles.cs: adding files from the pickers, drag and drop, and other launches.
 /// - MainWindow.Saving.cs: saving the list as a PDF.
+/// - MainWindow.SavingSections.cs: saving a split list as several PDFs.
+/// - MainWindow.SourceCopies.cs: keeping a copy of a source PDF that is saved over.
 /// - MainWindow.SizeEstimate.cs: the estimated output size shown at the bottom.
 /// - MainWindow.Selection.cs: selecting pages and select mode.
-/// - MainWindow.Reordering.cs: sorting, and dragging pages to a new place.
-/// - MainWindow.Pages.cs: page commands (rotate, duplicate, remove and so on) and undo.
-/// - MainWindow.Sections.cs: splitting the list into several PDFs.
+/// - MainWindow.Reordering.cs: sorting, and moving pages with the mouse or the keyboard.
+/// - MainWindow.Pages.cs: page commands (rotate, duplicate, remove and so on).
+/// - MainWindow.Undo.cs: undo and redo.
+/// - MainWindow.Sections.cs: splitting the list into sections.
 /// - MainWindow.Viewer.cs: the full-window page viewer.
 /// - MainWindow.Normalize.cs: turning sideways or upside-down pages the right way up.
 /// </para>
@@ -60,6 +63,21 @@ public sealed partial class MainWindow : Window
     /// window is still being built check this and do nothing.
     /// </summary>
     private bool _isInitialized;
+
+    /// <summary>
+    /// How many operations are showing the progress bar. A save and Normalize can run at the
+    /// same time, and the bar stays until both are done.
+    /// </summary>
+    private int _busyCount;
+
+    /// <summary>The value of <see cref="Pages"/>, or null after the list has changed.</summary>
+    private List<DocumentItem>? _pagesCache;
+
+    /// <summary>The rows that are pages, without the section dividers.</summary>
+    private IReadOnlyList<DocumentItem> Pages => _pagesCache ??= _documentItems.Where(IsPage).ToList();
+
+    /// <summary>The grid or the list, whichever is being shown.</summary>
+    private ListViewBase ActiveView => _isGridView ? DocumentGridView : DocumentListView;
 
     public MainWindow()
     {
@@ -264,9 +282,15 @@ public sealed partial class MainWindow : Window
         if (_isSelectMode)
             return;
 
-        if (ItemFromVisual(e.OriginalSource) is not { } item || !IsPage(item))
-            return;
+        if (ItemFromVisual(e.OriginalSource) is { } item && IsPage(item))
+            await TryOpenViewerAsync(item);
+    }
 
+    /// <summary>
+    /// Opens a page in the viewer. Shows an error message if that fails.
+    /// </summary>
+    private async Task TryOpenViewerAsync(DocumentItem item)
+    {
         try
         {
             await OpenViewerAsync(item);
@@ -359,6 +383,18 @@ public sealed partial class MainWindow : Window
     }
 
     // ----- Helpers used by the other MainWindow files -----
+
+    private static bool IsPage(DocumentItem item) => item.Type != DocumentType.SectionBreak;
+
+    /// <summary>
+    /// Shows the progress bar while an operation runs. Call it with true at the start and with
+    /// false at the end.
+    /// </summary>
+    private void SetBusy(bool busy)
+    {
+        _busyCount = Math.Max(0, _busyCount + (busy ? 1 : -1));
+        BusyBar.Visibility = _busyCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     /// <summary>
     /// Shows a message with an OK button.

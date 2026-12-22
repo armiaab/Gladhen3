@@ -12,133 +12,122 @@ using System.Threading.Tasks;
 
 namespace Gladhen3;
 
-/// <summary>Normalize: turns every page the right way up.</summary>
+// Normalize: rotates sideways and upside-down pages so that they are the right way up.
+//
+// OrientationDetector works out the right rotation of each page in the background. Each page is
+// rotated as soon as its result arrives. The user can go on editing meanwhile: a page that was
+// removed or rotated by hand after the check started is left alone.
 public sealed partial class MainWindow
 {
-    /// <summary>The check under way, if there is one.</summary>
-    private CancellationTokenSource? _normalizeCts;
-
-    /// <summary>The pages the last check could not judge, for "Select them".</summary>
-    private List<DocumentItem> _leftAlone = [];
-
-    private bool _watchingStatus;
-
-    /// <summary>How many operations are using the busy bar; save and normalize can overlap.</summary>
-    private int _busyCount;
-
-    private void SetBusy(bool busy)
+    /// <summary>
+    /// One run of Normalize: the pages it checks, and what it found.
+    /// </summary>
+    private sealed class NormalizeRun(List<PageToCheck> pages) : IDisposable
     {
-        _busyCount = Math.Max(0, _busyCount + (busy ? 1 : -1));
-        BusyBar.Visibility = _busyCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        private readonly CancellationTokenSource _cancellation = new();
+
+        public List<PageToCheck> Pages { get; } = pages;
+
+        /// <summary>Every result, stored by the background threads as soon as it is known.</summary>
+        public ConcurrentDictionary<PageToCheck, OrientationFinding> Found { get; } = new();
+
+        /// <summary>
+        /// The results that have been applied to the list. Only used on the UI thread. If the
+        /// user stops the run, this can hold fewer results than <see cref="Found"/>.
+        /// </summary>
+        public Dictionary<PageToCheck, OrientationFinding> Applied { get; } = [];
+
+        public CancellationToken CancellationToken => _cancellation.Token;
+
+        public bool IsStopped => _cancellation.IsCancellationRequested;
+
+        public void Stop() => _cancellation.Cancel();
+
+        public void Dispose() => _cancellation.Dispose();
     }
 
-    /// <summary>The pages to normalize.</summary>
+    /// <summary>
+    /// Stores each result in <see cref="NormalizeRun.Found"/> before passing it on.
+    /// </summary>
     /// <remarks>
-    /// The anchored or viewed page; else the selection when it is a real choice (two or more,
-    /// or any in select mode); else every page.
+    /// <paramref name="next"/> delivers its reports to the UI thread later, so some can still be
+    /// on their way when the check ends. Storing the results here makes sure none are missed.
     /// </remarks>
-    private List<DocumentItem> NormalizeTargets(DocumentItem? anchor)
+    private sealed class FindingRecorder(
+        NormalizeRun run,
+        IProgress<(PageToCheck Page, OrientationFinding Finding)> next) : IProgress<(PageToCheck Page, OrientationFinding Finding)>
     {
-        if (anchor != null || _viewerItem != null) return TargetItems(anchor);
-
-        var selected = SelectedItemsInOrder();
-        return selected.Count >= (_isSelectMode ? 1 : 2) ? selected : [.. Pages];
+        public void Report((PageToCheck Page, OrientationFinding Finding) value)
+        {
+            run.Found[value.Page] = value.Finding;
+            next.Report(value);
+        }
     }
 
-    /// <summary>Checks each page and turns it as soon as its result arrives.</summary>
-    /// <remarks>
-    /// The list stays editable: a page removed or turned by hand meanwhile is left alone, and
-    /// undo or redo stops the check.
-    /// </remarks>
+    /// <summary>How many pages had each outcome.</summary>
+    private readonly record struct NormalizeSummary(int Rotated, int AlreadyUpright, int Undecided, int NotChecked, int Failed);
+
+    /// <summary>The run in progress, or null.</summary>
+    private NormalizeRun? _normalizeRun;
+
+    /// <summary>
+    /// The pages whose orientation the last run couldn't work out. The "Select them" link
+    /// selects these.
+    /// </summary>
+    private List<DocumentItem> _undecidedPages = [];
+
+    /// <summary>True once the "Select them" link hides itself when the status text changes.</summary>
+    private bool _hidesReviewLinkOnStatusChange;
+
+    /// <summary>
+    /// The pages to normalize: the right-clicked page or the page in the viewer, if there is
+    /// one, then the pages the user selected, and otherwise every page.
+    /// </summary>
+    private List<DocumentItem> GetPagesToNormalize(DocumentItem? menuPage)
+    {
+        if (menuPage != null || IsViewerOpen)
+            return GetCommandTargets(menuPage);
+
+        var chosen = GetDeliberateSelection();
+        return chosen.Count > 0 ? chosen : [.. Pages];
+    }
+
     private async Task NormalizeAsync(List<DocumentItem> targets)
     {
-        if (_normalizeCts != null)
+        if (_normalizeRun != null)
         {
             StatusTextBlock.Text = _resourceLoader.GetString("StatusNormalizeBusy");
             return;
         }
 
-        // Blank pages have nothing on them to read.
-        var pages = targets.Where(item => item.Type is DocumentType.PdfPage or DocumentType.Image).Select(PageToCheck.Of).ToList();
+        // Blank pages have no right way up.
+        var pages = targets
+            .Where(item => item.Type is DocumentType.PdfPage or DocumentType.Image)
+            .Select(PageToCheck.Of)
+            .ToList();
         if (pages.Count == 0)
         {
             StatusTextBlock.Text = _resourceLoader.GetString(Pages.Count > 0 ? "StatusNormalizeNothing" : "StatusNoPagesYet");
             return;
         }
 
-        // One undo step for the whole run, recorded before it starts.
+        // The whole run is one undo step, recorded before the first page is rotated.
         RecordUndo();
         var undoStep = _undo[^1];
 
-        var cts = new CancellationTokenSource();
-        _normalizeCts = cts;
+        using var run = new NormalizeRun(pages);
+        var modelFailure = await CheckPagesAsync(run);
 
-        // Everything found, and what was actually applied; they differ after a stop.
-        var results = new ConcurrentDictionary<PageToCheck, OrientationFinding>();
-        var handled = new Dictionary<PageToCheck, OrientationFinding>();
+        if (!run.IsStopped)
+            ApplyRemainingResults(run);
 
-        var found = new Progress<(PageToCheck Page, OrientationFinding Finding)>(report =>
-        {
-            if (cts.IsCancellationRequested) return;
-
-            handled[report.Page] = report.Finding;
-            Apply(report.Page, report.Finding);
-            StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusNormalizing"), handled.Count, pages.Count);
-        });
-
-        NormalizeStopButton.Visibility = Visibility.Visible;
-        SetBusy(true);
-        StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusNormalizing"), 0, pages.Count);
-        Log.Information("Normalize: checking {Count} page(s)", pages.Count);
-
-        var options = new OrientationOptions(AppSettings.Current.OrientationMethod, AppSettings.Current.OrientationTextRecognitionFallback);
-        OrientationModelException? modelFailure = null;
-
-        bool stopped;
-        try
-        {
-            await Task.Run(() => OrientationDetector.DetectAsync(pages, options, new Tee(results, found), cts.Token), cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            // Stopped; the token says so below.
-        }
-        // The model failed to load: report it once, not per page.
-        catch (OrientationModelException ex)
-        {
-            Log.Warning(ex, "Normalize: the orientation model {Method} could not be used ({Reason})", options.Method, ex.Reason);
-            modelFailure = ex;
-        }
-        finally
-        {
-            // Check the token, not whether it threw: a late stop throws nothing.
-            stopped = cts.IsCancellationRequested;
-            NormalizeStopButton.Visibility = Visibility.Collapsed;
-            SetBusy(false);
-            _normalizeCts = null;
-            cts.Dispose();
-        }
-
-        // Progress reports may still be queued; take what has not arrived from the full set.
-        if (!stopped)
-        {
-            foreach (var (page, finding) in results)
-            {
-                if (handled.TryAdd(page, finding)) Apply(page, finding);
-            }
-        }
-
-        var summary = Summarize(handled);
-        if (summary.Turned == 0 && _undo.Count > 0 && ReferenceEquals(_undo[^1], undoStep))
-        {
-            // Nothing changed, so there is nothing to undo.
-            _undo.RemoveAt(_undo.Count - 1);
-            UpdateUndoState();
-        }
+        var summary = Summarize(run.Applied);
+        if (summary.Rotated == 0)
+            RemoveUnusedUndoStep(undoStep);
 
         Log.Information("Normalize: {Handled}/{Count} checked, {Summary}{Stopped}; {Evidence}",
-            handled.Count, pages.Count, summary, stopped ? ", stopped" : "",
-            string.Join(", ", handled.Values.GroupBy(f => f.Evidence).Select(g => $"{g.Key}={g.Count()}")));
+            run.Applied.Count, pages.Count, summary, run.IsStopped ? ", stopped" : "",
+            string.Join(", ", run.Applied.Values.GroupBy(f => f.Evidence).Select(g => $"{g.Key}={g.Count()}")));
 
         if (modelFailure != null)
         {
@@ -149,124 +138,226 @@ public sealed partial class MainWindow
             return;
         }
 
-        StatusTextBlock.Text = DescribeNormalized(summary, handled.Count, pages.Count, stopped);
-        OfferLeftAlone(handled.Where(h => h.Value.Turn == null).Select(h => h.Key.Item));
+        // The link is hidden whenever the status text changes, so set the text first.
+        StatusTextBlock.Text = DescribeResult(summary, run);
+        OfferToSelectUndecidedPages(run);
 
-        var unreadable = handled.Values.Count(f => f.Evidence == OrientationEvidence.NoRecognizer);
-        if (unreadable > 0) await OfferTextRecognitionAsync(unreadable);
+        if (summary.NotChecked > 0)
+            await OfferTextRecognitionAsync(summary.NotChecked);
     }
 
-    /// <summary>Shows "Select them" when some pages could not be judged.</summary>
-    /// <remarks>Not for a single page in the viewer.</remarks>
-    private void OfferLeftAlone(IEnumerable<DocumentItem> pages)
+    /// <summary>
+    /// Checks the pages in the background, and rotates each one as its result arrives.
+    /// </summary>
+    /// <returns>Why the orientation model couldn't be used, or null if there was no such problem.</returns>
+    private async Task<OrientationModelException?> CheckPagesAsync(NormalizeRun run)
     {
-        _leftAlone = InListOrder(pages);
-        if (_leftAlone.Count == 0 || IsViewerOpen) return;
-
-        // The link belongs to the summary, so hide it once the status changes.
-        if (!_watchingStatus)
+        // Progress runs this on the UI thread, because it is created there.
+        var progress = new Progress<(PageToCheck Page, OrientationFinding Finding)>(report =>
         {
-            StatusTextBlock.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => NormalizeReviewButton.Visibility = Visibility.Collapsed);
-            _watchingStatus = true;
+            if (run.IsStopped)
+                return;
+
+            run.Applied[report.Page] = report.Finding;
+            ApplyRotation(report.Page, report.Finding);
+            StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusNormalizing"), run.Applied.Count, run.Pages.Count);
+        });
+
+        var settings = AppSettings.Current;
+        var options = new OrientationOptions(settings.OrientationMethod, settings.OrientationTextRecognitionFallback);
+
+        _normalizeRun = run;
+        NormalizeStopButton.Visibility = Visibility.Visible;
+        SetBusy(true);
+        StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusNormalizing"), 0, run.Pages.Count);
+        Log.Information("Normalize: checking {Count} page(s)", run.Pages.Count);
+
+        try
+        {
+            await Task.Run(
+                () => OrientationDetector.DetectAsync(run.Pages, options, new FindingRecorder(run, progress), run.CancellationToken),
+                run.CancellationToken);
+            return null;
         }
+        catch (OperationCanceledException)
+        {
+            // The user stopped it. The caller sees that from run.IsStopped.
+            return null;
+        }
+        catch (OrientationModelException ex)
+        {
+            Log.Warning(ex, "Normalize: the orientation model {Method} could not be used ({Reason})", options.Method, ex.Reason);
+            return ex;
+        }
+        finally
+        {
+            NormalizeStopButton.Visibility = Visibility.Collapsed;
+            SetBusy(false);
+            _normalizeRun = null;
+        }
+    }
+
+    /// <summary>
+    /// Applies the results that were found but whose progress report hasn't arrived yet.
+    /// </summary>
+    private void ApplyRemainingResults(NormalizeRun run)
+    {
+        foreach (var (page, finding) in run.Found)
+        {
+            if (run.Applied.TryAdd(page, finding))
+                ApplyRotation(page, finding);
+        }
+    }
+
+    /// <summary>
+    /// Rotates a page as found, unless it was removed or rotated since the check started.
+    /// </summary>
+    private void ApplyRotation(PageToCheck page, OrientationFinding finding)
+    {
+        if (finding.Turn is not { } rotation)
+            return;
+
+        var item = page.Item;
+        if (item.Rotation == page.Rotation && _documentItems.Contains(item))
+            item.Rotation = rotation;
+    }
+
+    /// <summary>
+    /// Removes the undo step recorded for a run that didn't rotate anything, unless the user has
+    /// made another change since.
+    /// </summary>
+    private void RemoveUnusedUndoStep(ListState undoStep)
+    {
+        if (_undo.Count == 0 || !ReferenceEquals(_undo[^1], undoStep))
+            return;
+
+        _undo.RemoveAt(_undo.Count - 1);
+        UpdateUndoState();
+    }
+
+    /// <summary>
+    /// Stops the run, if there is one. Pages that were already rotated stay rotated.
+    /// </summary>
+    private void StopNormalize()
+    {
+        _normalizeRun?.Stop();
+    }
+
+    private void NormalizeStop_Click(object sender, RoutedEventArgs e)
+    {
+        StopNormalize();
+    }
+
+    // ----- Reporting the result -----
+
+    /// <summary>
+    /// Counts the pages by outcome.
+    /// </summary>
+    /// <remarks>
+    /// A page that the user rotated by hand during the run doesn't count as rotated.
+    /// </remarks>
+    private static NormalizeSummary Summarize(Dictionary<PageToCheck, OrientationFinding> applied)
+    {
+        int CountEvidence(OrientationEvidence evidence) => applied.Values.Count(finding => finding.Evidence == evidence);
+
+        return new NormalizeSummary(
+            Rotated: applied.Count(result => result.Value.Turn is { } rotation
+                && rotation != result.Key.Rotation
+                && rotation == result.Key.Item.Rotation),
+            AlreadyUpright: applied.Count(result => result.Value.Turn == result.Key.Rotation),
+            Undecided: CountEvidence(OrientationEvidence.Undecided),
+            NotChecked: CountEvidence(OrientationEvidence.NoRecognizer),
+            Failed: CountEvidence(OrientationEvidence.Failed));
+    }
+
+    /// <summary>
+    /// The status text, such as "3 turned upright, 37 already upright". Outcomes that no page
+    /// had are left out.
+    /// </summary>
+    private string DescribeResult(NormalizeSummary summary, NormalizeRun run)
+    {
+        var parts = new List<string>();
+        void AddPart(int count, string key)
+        {
+            if (count > 0)
+                parts.Add(string.Format(_resourceLoader.GetString(key), count));
+        }
+
+        AddPart(summary.Rotated, "NormalizeTurned");
+        AddPart(summary.AlreadyUpright, "NormalizeAlreadyUpright");
+        AddPart(summary.Undecided, "NormalizeLeftAlone");
+        AddPart(summary.NotChecked, "NormalizeNotChecked");
+        AddPart(summary.Failed, "NormalizeFailed");
+        var description = string.Join(", ", parts);
+
+        if (!run.IsStopped)
+            return string.Format(_resourceLoader.GetString("StatusNormalized"), description);
+
+        if (run.Applied.Count == 0)
+            return _resourceLoader.GetString("StatusNormalizeStoppedEarly");
+
+        return string.Format(_resourceLoader.GetString("StatusNormalizeStopped"), run.Applied.Count, run.Pages.Count, description);
+    }
+
+    /// <summary>
+    /// Shows the "Select them" link if there are pages without a clear orientation. The viewer
+    /// shows only one page, so there the link isn't needed.
+    /// </summary>
+    private void OfferToSelectUndecidedPages(NormalizeRun run)
+    {
+        var undecided = run.Applied.Where(result => result.Value.Turn == null).Select(result => result.Key.Item);
+        _undecidedPages = InListOrder(undecided);
+        if (_undecidedPages.Count == 0 || IsViewerOpen)
+            return;
+
+        // The link belongs to the status text beside it, so it goes away when that changes.
+        if (!_hidesReviewLinkOnStatusChange)
+        {
+            StatusTextBlock.RegisterPropertyChangedCallback(
+                TextBlock.TextProperty,
+                (_, _) => NormalizeReviewButton.Visibility = Visibility.Collapsed);
+            _hidesReviewLinkOnStatusChange = true;
+        }
+
         NormalizeReviewButton.Visibility = Visibility.Visible;
     }
 
     private void NormalizeReview_Click(object sender, RoutedEventArgs e)
     {
-        var pages = _leftAlone.Where(_documentItems.Contains).ToList();
-        if (pages.Count == 0) return;
+        var pages = _undecidedPages.Where(_documentItems.Contains).ToList();
+        if (pages.Count == 0)
+            return;
 
         var view = ActiveView;
         view.SelectedItems.Clear();
-        foreach (var page in pages) view.SelectedItems.Add(page);
+        foreach (var page in pages)
+            view.SelectedItems.Add(page);
         view.ScrollIntoView(pages[0]);
 
         StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusSelectedPages"), pages.Count);
     }
 
-    private readonly record struct NormalizeSummary(int Turned, int Upright, int Unsure, int NotChecked, int Failed);
-
+    /// <summary>
+    /// Explains that pages weren't checked because Windows has no text recognition installed,
+    /// and offers to open the language settings.
+    /// </summary>
     /// <remarks>
-    /// Turned or upright only if the page still has the found turn; pages the user changed or
-    /// removed meanwhile count as neither. An unreadable picture is "not checked", not "no text".
+    /// Windows installs text recognition with a language, but not every language has it.
+    /// Indonesian, for example, doesn't.
     /// </remarks>
-    private static NormalizeSummary Summarize(Dictionary<PageToCheck, OrientationFinding> handled) => new(
-        handled.Count(h => h.Value.Turn is { } turn && turn != h.Key.Rotation && h.Key.Item.Rotation == turn),
-        handled.Count(h => h.Value.Turn == h.Key.Rotation),
-        handled.Count(h => h.Value.Evidence == OrientationEvidence.Undecided),
-        handled.Count(h => h.Value.Evidence == OrientationEvidence.NoRecognizer),
-        handled.Count(h => h.Value.Evidence == OrientationEvidence.Failed));
-
-    /// <summary>Turns one page as found, unless it changed since it was checked.</summary>
-    private void Apply(PageToCheck page, OrientationFinding finding)
-    {
-        if (finding.Turn is not { } turn) return;
-
-        var item = page.Item;
-        if (item.Rotation != page.Rotation || !_documentItems.Contains(item)) return;
-
-        item.Rotation = turn;
-    }
-
-    /// <summary>Stops the check, keeping the turns so far; one undo reverts them.</summary>
-    private void StopNormalize() => _normalizeCts?.Cancel();
-
-    private void NormalizeStop_Click(object sender, RoutedEventArgs e) => StopNormalize();
-
-    /// <summary>"3 turned upright, 37 already upright, 2 unchanged", leaving out the noughts.</summary>
-    private string DescribeNormalized(NormalizeSummary summary, int handled, int total, bool stopped)
-    {
-        var parts = new List<string>();
-        void Add(int count, string key)
-        {
-            if (count > 0) parts.Add(string.Format(_resourceLoader.GetString(key), count));
-        }
-
-        Add(summary.Turned, "NormalizeTurned");
-        Add(summary.Upright, "NormalizeAlreadyUpright");
-        Add(summary.Unsure, "NormalizeLeftAlone");
-        Add(summary.NotChecked, "NormalizeNotChecked");
-        Add(summary.Failed, "NormalizeFailed");
-
-        var described = string.Join(", ", parts);
-        if (!stopped) return string.Format(_resourceLoader.GetString("StatusNormalized"), described);
-
-        return handled == 0
-            ? _resourceLoader.GetString("StatusNormalizeStoppedEarly")
-            : string.Format(_resourceLoader.GetString("StatusNormalizeStopped"), handled, total, described);
-    }
-
-    /// <summary>Explains skipped pictures when Windows has no text recognizer installed.</summary>
-    /// <remarks>
-    /// Only when text recognition is the chosen method; Windows has none for Indonesian, so
-    /// adding a language that has one (or using the model) fixes it.
-    /// </remarks>
-    private async Task OfferTextRecognitionAsync(int pages)
+    private async Task OfferTextRecognitionAsync(int pageCount)
     {
         var dialog = new ContentDialog
         {
             Title = _resourceLoader.GetString("DialogTitleNoTextRecognition"),
-            Content = string.Format(_resourceLoader.GetString("DialogContentNoTextRecognition"), pages),
+            Content = string.Format(_resourceLoader.GetString("DialogContentNoTextRecognition"), pageCount),
             PrimaryButtonText = _resourceLoader.GetString("DialogButtonOpenLanguageSettings"),
             CloseButtonText = _resourceLoader.GetString("DialogButtonOK"),
             DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Content.XamlRoot
+            XamlRoot = Content.XamlRoot,
         };
 
         if (await Dialogs.DialogHost.ShowAsync(dialog) == ContentDialogResult.Primary)
             await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:regionlanguage"));
-    }
-
-    /// <summary>Records every finding and forwards each to be applied.</summary>
-    private sealed class Tee(
-        ConcurrentDictionary<PageToCheck, OrientationFinding> results,
-        IProgress<(PageToCheck Page, OrientationFinding Finding)> next) : IProgress<(PageToCheck Page, OrientationFinding Finding)>
-    {
-        public void Report((PageToCheck Page, OrientationFinding Finding) value)
-        {
-            results[value.Page] = value.Finding;
-            next.Report(value);
-        }
     }
 }

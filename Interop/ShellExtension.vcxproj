@@ -112,11 +112,6 @@
       <ModuleDefinitionFile>.\ShellExtension.def</ModuleDefinitionFile>
       <RegisterOutput>false</RegisterOutput>
     </Link>
-    <PostBuildEvent>
-      <Command>if not exist "$(SolutionDir)Win32\$(Configuration)" md "$(SolutionDir)Win32\$(Configuration)"
-copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"</Command>
-      <Message>Copying ShellExtension.dll to solution root...</Message>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- ── Release|Win32 ────────────────────────────────────────────── -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -143,11 +138,6 @@ copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"<
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <RegisterOutput>false</RegisterOutput>
     </Link>
-    <PostBuildEvent>
-      <Command>if not exist "$(SolutionDir)Win32\$(Configuration)" md "$(SolutionDir)Win32\$(Configuration)"
-copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"</Command>
-      <Message>Copying ShellExtension.dll to solution root...</Message>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- ── Debug|x64 ────────────────────────────────────────────────── -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -168,11 +158,6 @@ copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"<
       <ModuleDefinitionFile>.\ShellExtension.def</ModuleDefinitionFile>
       <RegisterOutput>false</RegisterOutput>
     </Link>
-    <PostBuildEvent>
-      <Command>if not exist "$(SolutionDir)x64\$(Configuration)" md "$(SolutionDir)x64\$(Configuration)"
-copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"</Command>
-      <Message>Copying ShellExtension.dll to solution root...</Message>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- ── Release|x64 ──────────────────────────────────────────────── -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -199,11 +184,6 @@ copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"<
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <RegisterOutput>false</RegisterOutput>
     </Link>
-    <PostBuildEvent>
-      <Command>if not exist "$(SolutionDir)x64\$(Configuration)" md "$(SolutionDir)x64\$(Configuration)"
-copy /Y "$(OutDir)$(TargetName)$(TargetExt)" "$(SolutionDir)ShellExtension.dll"</Command>
-      <Message>Copying ShellExtension.dll to solution root...</Message>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- ── Source files ─────────────────────────────────────────────── -->
   <ItemGroup>

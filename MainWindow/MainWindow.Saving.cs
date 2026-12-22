@@ -13,8 +13,8 @@ namespace Gladhen3;
 
 // Saving the list as a PDF file.
 //
-// Saving several sections as separate PDFs is in MainWindow.Sections.cs. The PDF itself is built
-// by PdfService.
+// Saving several sections as separate PDFs is in MainWindow.SavingSections.cs. The PDF itself is
+// built by PdfService.
 public sealed partial class MainWindow
 {
     /// <summary>

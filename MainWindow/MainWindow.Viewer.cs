@@ -1,6 +1,5 @@
 ﻿using Gladhen3.Models;
 using Gladhen3.Services;
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -16,7 +15,6 @@ using System.Threading.Tasks;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Windows.System;
-using Windows.UI.Core;
 
 namespace Gladhen3;
 
@@ -670,7 +668,7 @@ public sealed partial class MainWindow
         if (!IsViewerOpen)
             return;
 
-        var control = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
+        var control = IsKeyDown(VirtualKey.Control);
         var wholeWidthVisible = ViewerScroll.ScrollableWidth < 1;
 
         switch (e.Key)
@@ -886,5 +884,32 @@ public sealed partial class MainWindow
             Log.Error(ex, "Could not open {Path} in another application", item.FilePath);
             StatusTextBlock.Text = _resourceLoader.GetString("StatusUnexpectedError");
         }
+    }
+
+    /// <summary>
+    /// Updates the viewer's position and its "page 3 of 10" text after the list was reordered or
+    /// rows were removed. If the page on show was removed, moves on to the page in its place.
+    /// </summary>
+    private void ReindexViewerPage()
+    {
+        if (_viewerItem == null)
+            return;
+
+        if (Pages.Count == 0)
+        {
+            CloseViewer();
+            return;
+        }
+
+        var pages = Pages.ToList();
+        var position = pages.IndexOf(_viewerItem);
+        if (position < 0)
+        {
+            position = Math.Clamp(_viewerPosition, 0, pages.Count - 1);
+            _viewerItem = pages[position];
+        }
+
+        _viewerPosition = position;
+        UpdateViewerControls(pages);
     }
 }

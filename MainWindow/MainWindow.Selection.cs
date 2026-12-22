@@ -17,6 +17,12 @@ namespace Gladhen3;
 // check box on every page, so that a single click (or tap) adds or removes a page.
 public sealed partial class MainWindow
 {
+    /// <summary>
+    /// The row that last had the keyboard focus. Opening a menu moves the focus to the menu, so
+    /// a menu command can't ask which row has it.
+    /// </summary>
+    private DocumentItem? _lastFocusedItem;
+
     private void ToggleSelectModeMenu_Click(object sender, RoutedEventArgs e)
     {
         SelectModeToggle.IsChecked = !SelectModeToggle.IsChecked;
@@ -187,5 +193,115 @@ public sealed partial class MainWindow
     {
         var selected = ActiveView.SelectedItems.OfType<DocumentItem>().Where(item => includeSectionBreaks || IsPage(item));
         return InListOrder(selected);
+    }
+
+    /// <summary>
+    /// The selected pages, or an empty list if the user hasn't clearly chosen any.
+    /// </summary>
+    /// <remarks>
+    /// Clicking a page selects it, so one selected page may only mean that the user clicked
+    /// somewhere. That counts as a choice only in select mode, where the user ticks a check box.
+    /// Two or more selected pages always count.
+    /// </remarks>
+    private List<DocumentItem> GetDeliberateSelection()
+    {
+        var selected = SelectedItemsInOrder();
+        var minimum = _isSelectMode ? 1 : 2;
+        return selected.Count >= minimum ? selected : [];
+    }
+
+    private void SelectOddPages_Click(object sender, RoutedEventArgs e)
+    {
+        SelectAlternatePages(odd: true);
+    }
+
+    private void SelectEvenPages_Click(object sender, RoutedEventArgs e)
+    {
+        SelectAlternatePages(odd: false);
+    }
+
+    /// <summary>
+    /// Selects pages 1, 3, 5 and so on, or pages 2, 4, 6 and so on.
+    /// </summary>
+    private void SelectAlternatePages(bool odd)
+    {
+        if (Pages.Count == 0)
+        {
+            StatusTextBlock.Text = _resourceLoader.GetString("StatusNoPagesYet");
+            return;
+        }
+
+        var view = ActiveView;
+        view.SelectedItems.Clear();
+        for (var i = odd ? 0 : 1; i < Pages.Count; i += 2)
+            view.SelectedItems.Add(Pages[i]);
+
+        StatusTextBlock.Text = string.Format(_resourceLoader.GetString("StatusSelectedPages"), view.SelectedItems.Count);
+    }
+
+    // ----- Finding rows -----
+
+    private void DocumentView_GotFocus(object sender, RoutedEventArgs e)
+    {
+        if (ItemFromVisual(e.OriginalSource) is { } item)
+            _lastFocusedItem = item;
+    }
+
+    /// <summary>
+    /// The row a menu command or shortcut acts on when it needs just one: the first selected
+    /// row, or else the row that has or last had the focus.
+    /// </summary>
+    private DocumentItem? GetCurrentItem()
+    {
+        if (SelectedItemsInOrder(includeSectionBreaks: true) is [var firstSelected, ..])
+            return firstSelected;
+
+        if (ItemFromVisual(FocusManager.GetFocusedElement(Content.XamlRoot)) is { } focused)
+            return focused;
+
+        return _lastFocusedItem != null && _documentItems.Contains(_lastFocusedItem) ? _lastFocusedItem : null;
+    }
+
+    /// <summary>
+    /// The row that a visual element belongs to, or null if it isn't part of a row.
+    /// </summary>
+    /// <remarks>
+    /// Elements inside a row have the row as their DataContext. The list's own container around
+    /// them doesn't, but has the row as its Content.
+    /// </remarks>
+    private static DocumentItem? ItemFromVisual(object? source)
+    {
+        for (var current = source as DependencyObject; current != null; current = VisualTreeHelper.GetParent(current))
+        {
+            if (current is FrameworkElement { DataContext: DocumentItem fromContext })
+                return fromContext;
+
+            if (current is ContentControl { Content: DocumentItem fromContent })
+                return fromContent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Puts rows in the order they have in the list. Rows that aren't in the list are left out.
+    /// </summary>
+    private List<DocumentItem> InListOrder(IEnumerable<DocumentItem> items)
+    {
+        var indexByItem = BuildItemIndexMap(_documentItems);
+        return items.Where(indexByItem.ContainsKey).OrderBy(item => indexByItem[item]).ToList();
+    }
+
+    /// <summary>
+    /// The index of every row. Looking up many rows this way is much faster than calling
+    /// IndexOf for each one, which searches the whole list every time.
+    /// </summary>
+    private static Dictionary<DocumentItem, int> BuildItemIndexMap(IReadOnlyList<DocumentItem> items)
+    {
+        var indexByItem = new Dictionary<DocumentItem, int>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+            indexByItem[items[i]] = i;
+
+        return indexByItem;
     }
 }

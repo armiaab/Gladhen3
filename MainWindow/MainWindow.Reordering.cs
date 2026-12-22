@@ -1,19 +1,31 @@
 using Gladhen3.Models;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
+using Windows.UI.Core;
 
 namespace Gladhen3;
 
-// Changing the order of the pages: sorting, and dragging pages to a new place in the list.
+// Changing the order of the pages: sorting, dragging pages to a new place in the list, and
+// moving them with Ctrl+Shift+Up and Ctrl+Shift+Down.
 //
 // Dragging is built into the WinUI list (CanReorderItems in the XAML). The code here only
 // records an undo step and updates the sections afterwards.
 public sealed partial class MainWindow
 {
+    /// <summary>
+    /// The list as it was when the user started dragging. It becomes an undo step if the drag
+    /// moves anything.
+    /// </summary>
+    private ListState? _dragStart;
+
     private void DocumentView_DragItemsStarting(object sender, DragItemsStartingEventArgs e)
     {
         // Remember the list as it was. When the drop is reported, the list has already changed.
@@ -99,8 +111,105 @@ public sealed partial class MainWindow
         AddSortedSection();
 
         RecordUndo();
-        ApplyOrder(sorted);
+        ReorderRows(sorted);
 
         UpdateSectionSummaries();
+    }
+
+    // ----- Keyboard -----
+
+    /// <summary>
+    /// Enter opens the viewer, and Ctrl+Shift+Up or Down moves the focused row.
+    /// </summary>
+    /// <remarks>
+    /// This is the "preview" event, which comes before the list handles the key. The list uses
+    /// the arrow keys itself, so the normal KeyDown event never arrives for them.
+    /// </remarks>
+    private async void DocumentView_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        var control = IsKeyDown(VirtualKey.Control);
+        var item = ItemFromVisual(e.OriginalSource);
+
+        // Ctrl+Enter is the shortcut for splitting, and Enter does nothing on a section divider.
+        if (e.Key == VirtualKey.Enter && !control && item != null && IsPage(item))
+        {
+            e.Handled = true;
+            await TryOpenViewerAsync(item);
+            return;
+        }
+
+        if (e.Key is VirtualKey.Up or VirtualKey.Down && control && IsKeyDown(VirtualKey.Shift))
+        {
+            var step = e.Key == VirtualKey.Up ? -1 : 1;
+            e.Handled = MoveRow((ListViewBase)sender, item ?? GetCurrentItem(), step);
+        }
+    }
+
+    private static bool IsKeyDown(VirtualKey key)
+    {
+        return InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
+    }
+
+    /// <summary>
+    /// Moves a row up (<paramref name="step"/> is -1) or down (1), and keeps the focus on it.
+    /// </summary>
+    /// <returns>False if there is no such row, or it is already at that end of the list.</returns>
+    private bool MoveRow(ListViewBase view, DocumentItem? item, int step)
+    {
+        if (item == null)
+            return false;
+
+        _lastFocusedItem = item;
+
+        var index = _documentItems.IndexOf(item);
+        var newIndex = index + step;
+        if (index < 0 || newIndex < 0 || newIndex >= _documentItems.Count)
+            return false;
+
+        RecordUndo();
+        _documentItems.Move(index, newIndex);
+        ReindexViewerPage();
+        RefreshSections();
+
+        // The list creates a new container for the moved row during layout. Focus that one.
+        view.UpdateLayout();
+        (view.ContainerFromItem(item) as SelectorItem)?.Focus(FocusState.Keyboard);
+        view.ScrollIntoView(item);
+
+        StatusTextBlock.Text = _resourceLoader.GetString("StatusReorderComplete");
+        return true;
+    }
+
+    // ----- Changing the rows of the list -----
+
+    /// <summary>
+    /// Puts the rows in a new order, keeping the selection.
+    /// </summary>
+    private void ReorderRows(IReadOnlyList<DocumentItem> rows)
+    {
+        ReplaceRows(rows, ActiveView.SelectedItems.OfType<DocumentItem>().ToList());
+    }
+
+    /// <summary>
+    /// Replaces the whole contents of the list, then selects the given rows.
+    /// </summary>
+    private void ReplaceRows(IReadOnlyList<DocumentItem> rows, List<DocumentItem> rowsToSelect)
+    {
+        _documentItems.Clear();
+        foreach (var row in rows)
+            _documentItems.Add(row);
+
+        ReindexViewerPage();
+
+        if (rowsToSelect.Count == 0)
+            return;
+
+        DocumentGridView.SelectedItems.Clear();
+        DocumentListView.SelectedItems.Clear();
+        foreach (var row in InListOrder(rowsToSelect))
+        {
+            DocumentGridView.SelectedItems.Add(row);
+            DocumentListView.SelectedItems.Add(row);
+        }
     }
 }
